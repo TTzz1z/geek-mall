@@ -19,6 +19,9 @@ class PromotionService {
     }
 
     Map<String, Object> quote(long userId, BigDecimal merchandiseTotal, Long userCouponId) {
+        if (merchandiseTotal == null || merchandiseTotal.signum() < 0) {
+            throw new BusinessException("MK40001", "优惠试算金额无效");
+        }
         List<Map<String, Object>> lines = new ArrayList<>();
         BigDecimal discount = BigDecimal.ZERO;
 
@@ -52,6 +55,9 @@ class PromotionService {
 
     @Transactional
     Map<String, Object> freezeCoupon(String orderNo, long userId, long userCouponId, BigDecimal amount) {
+        if (amount == null || amount.signum() <= 0) {
+            throw new BusinessException("MK40001", "优惠券冻结金额必须大于 0");
+        }
         lockOrder(orderNo, false);
         if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT closed FROM marketing_coupon_order_lock WHERE order_no=?", Boolean.class, orderNo))) {
             throw new BusinessException("MK40909", "订单优惠券预留已关闭");

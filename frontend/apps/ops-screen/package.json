@@ -4,7 +4,10 @@
   "dependencies":{
     "@geek-mall/api-client":"workspace:*",
     "@geek-mall/api-types":"workspace:*",
+    "@geek-mall/business-enums":"workspace:*",
     "@geek-mall/design-tokens":"workspace:*",
+    "@geek-mall/shared-icons":"workspace:*",
+    "@geek-mall/shared-utils":"workspace:*",
     "@phosphor-icons/vue":"2.2.1",
     "echarts":"5.5.1",
     "vue":"3.5.13"

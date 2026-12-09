@@ -57,4 +57,26 @@ class AnswerGroundingTest {
         assertFalse(r.usedDraft());
         assertTrue(r.text().contains("NovaBuds Pro"));
     }
+
+    @Test
+    void allowsEchoingSearchBudgetConstraintWithoutDegradingValidLlmAnswer() {
+        String draft = "1) NovaBook 14（¥5999） SPU#10001";
+        String llm = "在您 ¥8000 预算（8000元以内）下，为您推荐 NovaBook 14（¥5999） SPU#10001。";
+        List<Map<String, Object>> tools = List.of(Map.of(
+                "toolName", "search_products",
+                "status", "SUCCESS",
+                "arguments", Map.of("budget", 8000, "priceMax", 8000),
+                "result", Map.of("budget", 8000, "priceMax", 8000, "data", Map.of("items", List.of(
+                        Map.of("id", 10001L, "title", "NovaBook 14", "minPrice", 5999.0)
+                )))
+        ));
+        AnswerGrounding.Result r = AnswerGrounding.ground(llm, draft, tools);
+        assertFalse(r.usedDraft());
+        assertTrue(r.issues().isEmpty());
+
+        // Still rejects fabricated product price not matching product or budget context
+        AnswerGrounding.Result fake = AnswerGrounding.ground("NovaBook 14 现价 ¥8000。", draft, tools);
+        assertTrue(fake.usedDraft());
+        assertTrue(fake.issues().stream().anyMatch(i -> i.startsWith("ungrounded_price:")));
+    }
 }

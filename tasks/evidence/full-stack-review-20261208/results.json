@@ -1,0 +1,65 @@
+{
+  "head": "abe60497093872b61fa82d10d9c2229dd25c603d",
+  "runtime": "Vue SFC + jsdom; production Java methods + isolated H2 MySQL mode; search uses an in-memory index double and local HTTP fixture",
+  "backend": {
+    "errors": 0.0,
+    "failures": 0.0,
+    "skipped": 0.0,
+    "tests": 93.0
+  },
+  "frontendPassed": 20.0,
+  "cases": [
+    {
+      "case": "checkout.cjs",
+      "output": [
+        "Pending requote -> submitted token: initial",
+        "After latest result: ¥80",
+        "After older result: ¥90 submitted token: obsolete"
+      ],
+      "exitCode": 0
+    },
+    {
+      "case": "case-list.cjs",
+      "output": [
+        "returned rows=1; reference visible=false; table rows=0",
+        "Failed to resolve component: el-table-column",
+        "If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement. | Failed to resolve component: el-table",
+        "If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.",
+        "render errors: [",
+        "  \"TypeError: Cannot destructure property 'row' of 'undefined' as it is undefined.\"",
+        "]"
+      ],
+      "exitCode": 0
+    },
+    {
+      "case": "com.geekmall.trade.RoundingProbe",
+      "output": [
+        "line paid=100.00; returned quantity=3; refund records sum=99.99"
+      ],
+      "exitCode": 0
+    },
+    {
+      "case": "com.geekmall.settlement.MetricProbe",
+      "output": [
+        "17:46:01.482 [main] INFO com.geekmall.settlement.AnalyticsDailyCarryJob -- analytics carry-forward from 2026-12-07 to 2026-12-08 inserted=1",
+        "rows copied into empty day: 1",
+        "distinct new orders=1; distinct new lines=2; deliveries=3; published ORDER_COUNT=9.00"
+      ],
+      "exitCode": 0
+    },
+    {
+      "case": "com.geekmall.marketing.AbProbe",
+      "output": [
+        "traffic_percent=1; unique visitors=100; assignments=100; by variant=[{VARIANT_CODE=A, N=53}, {VARIANT_CODE=B, N=47}]"
+      ],
+      "exitCode": 0
+    },
+    {
+      "case": "com.geekmall.search.SearchProbe",
+      "output": [
+        "reindex result={sourceCount=1, indexedCount=1, indexCount=2}; surviving IDs=[removed, active]; persisted=[{SOURCE_COUNT=1, INDEXED_COUNT=1, STATUS=SUCCESS}]"
+      ],
+      "exitCode": 0
+    }
+  ]
+}

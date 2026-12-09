@@ -1,0 +1,158 @@
+{
+  "corpusVersion": "retrieval-v3-corpus-2026-12-08",
+  "provenance": "Synthetic independent evaluation corpus extending R__phase6_ai_seed.sql with new product models, near-neighbor models, policy v2 SLA rules, stale/superseded versions, and live SKU catalog fixtures.",
+  "documents": [
+    {
+      "kbCode": "PRODUCT",
+      "sourceType": "PRODUCT_MANUAL",
+      "sourceId": "SPU-2001",
+      "title": "极客本 Pro 16 说明书",
+      "versionNo": 1,
+      "activationStatus": "ACTIVE",
+      "provenance": "v3-synthetic-curated",
+      "chunks": [
+        {
+          "section": "屏幕与定位",
+          "content": "极客本 Pro 16 采用 16 英寸 120Hz 高刷屏，支持 100% DCI-P3 色域，整机约 1.85kg，适合重度视频剪辑与 3D 渲染。"
+        },
+        {
+          "section": "硬件规格",
+          "content": "处理器：酷睿 Ultra 9；独立显卡：RTX 4070，显卡显存 8GB GDDR6；内存：32GB DDR5（双插槽可自行扩展升级至 64GB）；存储：2TB NVMe SSD。"
+        },
+        {
+          "section": "历史参考价",
+          "content": "历史首发参考价 ¥9999（文档价格仅供参考，实时成交价以商品详情页 SKU 报价为准）。"
+        }
+      ]
+    },
+    {
+      "kbCode": "PRODUCT",
+      "sourceType": "PRODUCT_MANUAL",
+      "sourceId": "SPU-2002",
+      "title": "NovaBuds Pro 耳机说明书",
+      "versionNo": 1,
+      "activationStatus": "ACTIVE",
+      "provenance": "v3-synthetic-curated",
+      "chunks": [
+        {
+          "section": "降噪与续航",
+          "content": "NovaBuds Pro 支持 48dB 主动降噪与空间音频，单次续航 8 小时，配合充电盒综合续航 36 小时，支持 IP54 防尘防水。"
+        },
+        {
+          "section": "连接与快充",
+          "content": "NovaBuds Pro 支持蓝牙 5.4 双设备连接，USB-C 快充 10 分钟可听歌 3 小时。"
+        }
+      ]
+    },
+    {
+      "kbCode": "PRODUCT",
+      "sourceType": "PRODUCT_MANUAL",
+      "sourceId": "SPU-2003",
+      "title": "NovaBuds Lite 耳机说明书",
+      "versionNo": 1,
+      "activationStatus": "ACTIVE",
+      "provenance": "v3-synthetic-curated",
+      "chunks": [
+        {
+          "section": "佩戴与续航",
+          "content": "NovaBuds Lite 采用半入耳式设计，支持通话降噪，单次续航 6 小时，配合充电盒综合续航 24 小时，不支持主动降噪（ANC）。"
+        }
+      ]
+    },
+    {
+      "kbCode": "PRODUCT",
+      "sourceType": "PRODUCT_MANUAL",
+      "sourceId": "SPU-2004",
+      "title": "极客显示器 27U 说明书",
+      "versionNo": 1,
+      "activationStatus": "ACTIVE",
+      "provenance": "v3-synthetic-curated",
+      "chunks": [
+        {
+          "section": "面板与接口",
+          "content": "极客显示器 27U 配备 27 英寸 4K IPS 面板，亮度 400 尼特（nit），覆盖 99% sRGB 色域，支持 Type-C 90W 反向供电与 HDMI 2.1 接口。"
+        }
+      ]
+    },
+    {
+      "kbCode": "PRODUCT",
+      "sourceType": "PRODUCT_MANUAL",
+      "sourceId": "SPU-1001",
+      "title": "极客本 Air 14 早期预热资料",
+      "versionNo": 0,
+      "activationStatus": "SUPERSEDED",
+      "provenance": "v3-synthetic-stale-superseded",
+      "chunks": [
+        {
+          "section": "早期预热",
+          "content": "极客本 Air 14 早期工程样机预热：预估参考价 ¥5499，限量试产预售方案。"
+        }
+      ]
+    },
+    {
+      "kbCode": "RULE",
+      "sourceType": "PLATFORM_RULE",
+      "sourceId": "AFTERSALE_V2",
+      "title": "平台售后服务规则 v2",
+      "versionNo": 2,
+      "activationStatus": "ACTIVE",
+      "provenance": "v3-synthetic-policy-v2",
+      "chunks": [
+        {
+          "section": "退货与质保",
+          "content": "平台售后服务规则（v2）：数码类商品支持 7 天无理由退货（商品完好、配件及包装齐全）；官方质保 24 个月。"
+        },
+        {
+          "section": "退款时限与运费",
+          "content": "退款到账时限 SLA：仅退款或退货验收入库审核通过后，退款将在 24 小时内原路退回至原支付账户。退货运费由责任方承担（质量问题由平台承担，非质量问题由买家承担，具体以运费险保单为准）。"
+        },
+        {
+          "section": "权限边界",
+          "content": "AI 助手仅可生成售后草稿或查询本人订单，不可直接发起正式退款或扣款。"
+        }
+      ]
+    }
+  ],
+  "liveSkuCatalog": [
+    {
+      "spuId": 1001,
+      "title": "极客本 Air 14",
+      "categoryId": 110,
+      "minPrice": 6999,
+      "maxPrice": 7499,
+      "skus": [
+        {"id": 100101, "skuCode": "AIR14-32G-1T", "price": 6999}
+      ]
+    },
+    {
+      "spuId": 2001,
+      "title": "极客本 Pro 16",
+      "categoryId": 110,
+      "minPrice": 10499,
+      "maxPrice": 11999,
+      "skus": [
+        {"id": 200101, "skuCode": "PRO16-4070-32G", "price": 10499}
+      ]
+    },
+    {
+      "spuId": 2002,
+      "title": "NovaBuds Pro",
+      "categoryId": 510,
+      "minPrice": 899,
+      "maxPrice": 899,
+      "skus": [
+        {"id": 200201, "skuCode": "NBP-BLACK", "price": 899}
+      ]
+    },
+    {
+      "spuId": 2003,
+      "title": "NovaBuds Lite",
+      "categoryId": 510,
+      "minPrice": 299,
+      "maxPrice": 299,
+      "skus": [
+        {"id": 200301, "skuCode": "NBL-WHITE", "price": 299}
+      ]
+    }
+  ]
+}

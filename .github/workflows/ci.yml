@@ -114,6 +114,8 @@ jobs:
         run: pnpm typecheck && pnpm test && pnpm build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
+      - name: Verify frontend Docker image build (frozen lockfile)
+        run: docker build --file frontend/Dockerfile --build-arg APP=mall-web -t geek-mall-web:ci frontend
   compose-contract-security:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -124,6 +126,8 @@ jobs:
       - name: Validate Compose definitions
         run: |
           docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.debug.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.observability.yml config --quiet
       - name: Contract schema samples
@@ -271,4 +275,51 @@ jobs:
         with:
           name: runtime-findings-${{ github.sha }}
           path: ${{ runner.temp }}/runtime-*.json
+          retention-days: 14
+  e2e-playwright:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [backend, frontend, compose-contract-security]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.8.0 }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Playwright E2E dependencies and Chromium
+        working-directory: e2e
+        run: |
+          pnpm install --frozen-lockfile=false
+          pnpm exec playwright install --with-deps chromium
+      - name: Boot full Compose stack for API and browser E2E
+        run: |
+          docker compose -f docker-compose.yml up -d --build
+          for port in 8088 8089 8090 8091; do
+            curl --fail --silent --show-error --retry 60 --retry-all-errors --retry-delay 2 "http://127.0.0.1:${port}/healthz"
+          done
+      - name: Run Playwright API core flow (project api)
+        env:
+          E2E_BASE_URL: http://127.0.0.1:8088
+          E2E_JSON_REPORT: ${{ runner.temp }}/playwright/api-results.json
+          E2E_OUTPUT_DIR: ${{ runner.temp }}/playwright/api-output
+        run: pnpm --dir e2e test:api
+      - name: Run Playwright real browser E2E (mall-web, admin-web, mobile-uniapp, ops-screen)
+        env:
+          E2E_MALL_URL: http://127.0.0.1:8088
+          E2E_ADMIN_URL: http://127.0.0.1:8089
+          E2E_MOBILE_URL: http://127.0.0.1:8090
+          E2E_OPS_URL: http://127.0.0.1:8091
+          E2E_JSON_REPORT: ${{ runner.temp }}/playwright/browser-results.json
+          E2E_OUTPUT_DIR: ${{ runner.temp }}/playwright/browser-output
+        run: pnpm --dir e2e test:browser
+      - name: Tear down ephemeral CI stack
+        if: always()
+        run: docker compose -f docker-compose.yml down
+      - name: Retain Playwright E2E reports and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-${{ github.sha }}
+          path: ${{ runner.temp }}/playwright/**
           retention-days: 14

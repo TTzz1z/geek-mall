@@ -7,10 +7,16 @@ import com.geekmall.common.security.AuthPrincipal;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -22,10 +28,22 @@ import java.util.UUID;
 class MarketingController {
     private final JdbcTemplate jdbc;
     private final SeckillInventoryService seckill;
+    private final TransactionTemplate tx;
 
     MarketingController(JdbcTemplate jdbc, SeckillInventoryService seckill) {
+        this(jdbc, seckill, jdbc.getDataSource() != null ? new DataSourceTransactionManager(jdbc.getDataSource()) : null);
+    }
+
+    @Autowired
+    MarketingController(JdbcTemplate jdbc, SeckillInventoryService seckill, PlatformTransactionManager txManager) {
         this.jdbc = jdbc;
         this.seckill = seckill;
+        if (txManager != null) {
+            this.tx = new TransactionTemplate(txManager);
+            this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        } else {
+            this.tx = null;
+        }
     }
 
     @GetMapping("/marketing/coupons/available")
@@ -47,6 +65,18 @@ class MarketingController {
     @PreAuthorize("hasRole('USER')")
     @Transactional
     ApiResponse<Map<String, Object>> receive(@PathVariable long id, @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
+        if (tx != null) {
+            return tx.execute(status -> doReceive(id, p, r));
+        }
+        return doReceive(id, p, r);
+    }
+
+    private ApiResponse<Map<String, Object>> doReceive(long id, AuthPrincipal p, HttpServletRequest r) {
+        var existing = jdbc.queryForList(
+                "SELECT id FROM marketing_user_coupon WHERE template_id=? AND user_id=?", id, p.userId());
+        if (!existing.isEmpty()) {
+            throw new BusinessException("MK40902", "同一优惠券只能领取一次");
+        }
         int changed = jdbc.update(
                 "UPDATE marketing_coupon_template SET received_qty=received_qty+1 WHERE id=? AND status='ENABLED' AND start_at<=CURRENT_TIMESTAMP AND end_at>CURRENT_TIMESTAMP AND received_qty<total_qty",
                 id);
@@ -54,7 +84,7 @@ class MarketingController {
         try {
             jdbc.update("INSERT INTO marketing_user_coupon(id,template_id,user_id,status,received_at) VALUES(?,?,?,'UNUSED',CURRENT_TIMESTAMP)",
                     DistributedId.next(), id, p.userId());
-        } catch (Exception e) {
+        } catch (DuplicateKeyException e) {
             throw new BusinessException("MK40902", "同一优惠券只能领取一次");
         }
         return ok(Map.of("templateId", id, "status", "UNUSED"), r);

@@ -113,7 +113,7 @@ services:
     depends_on: *security_check_depends
     volumes: ["minio-data:/data"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      test: ["CMD", "mc", "ready", "local"]
       interval: 10s
       timeout: 5s
       retries: 15

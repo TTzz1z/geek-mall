@@ -6,9 +6,9 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -22,8 +22,14 @@ class MerchantOrderController {
     }
 
     @GetMapping
-    ApiResponse<List<Map<String, Object>>> list(HttpServletRequest request) {
-        return ApiResponse.success(service.orders(), requestId(request));
+    ApiResponse<Object> list(
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer pageSize,
+            HttpServletRequest request) {
+        if (page == null && pageSize == null) {
+            return ApiResponse.success(service.orders(), requestId(request));
+        }
+        return ApiResponse.success(service.ordersPage(page, pageSize), requestId(request));
     }
 
     @GetMapping("/{subOrderNo}")

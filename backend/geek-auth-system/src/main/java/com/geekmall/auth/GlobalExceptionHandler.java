@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -19,9 +20,20 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(BusinessException.class)
     ResponseEntity<ApiResponse<Void>> business(BusinessException exception, HttpServletRequest request) {
-        HttpStatus status = exception.code().contains("403") ? HttpStatus.FORBIDDEN : HttpStatus.BAD_REQUEST;
+        String code = exception.code();
+        HttpStatus status = code.contains("401") ? HttpStatus.UNAUTHORIZED
+                : code.contains("403") ? HttpStatus.FORBIDDEN
+                : code.contains("404") ? HttpStatus.NOT_FOUND
+                : code.contains("409") ? HttpStatus.CONFLICT
+                : HttpStatus.BAD_REQUEST;
         return ResponseEntity.status(status)
-                .body(ApiResponse.failure(exception.code(), exception.getMessage(), requestId(request)));
+                .body(ApiResponse.failure(code, exception.getMessage(), requestId(request)));
+    }
+
+    @ExceptionHandler(AccessDeniedException.class)
+    @ResponseStatus(HttpStatus.FORBIDDEN)
+    ApiResponse<Void> accessDenied(AccessDeniedException exception, HttpServletRequest request) {
+        return ApiResponse.failure("AU40301", "当前角色没有此操作权限", requestId(request));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

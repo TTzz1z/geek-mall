@@ -24,12 +24,18 @@ class TradeRefundClient {
     }
 
     String refund(String orderNo, long itemId, String aftersaleNo, int quantity, BigDecimal approvedAmount) {
+        return refundDetail(orderNo, itemId, aftersaleNo, quantity, approvedAmount).status();
+    }
+
+    RefundResult refundDetail(String orderNo, long itemId, String aftersaleNo, int quantity, BigDecimal approvedAmount) {
         Map<String, Object> body = new HashMap<>();
         body.put("orderNo", orderNo);
         body.put("orderItemId", itemId);
         body.put("aftersaleId", aftersaleNo);
         body.put("quantity", quantity);
-        if (approvedAmount != null) body.put("approvedAmount", approvedAmount);
+        if (approvedAmount != null && approvedAmount.signum() > 0) {
+            body.put("approvedAmount", approvedAmount);
+        }
         try {
             JsonNode response = client.post().uri("/api/v1/internal/trade/refunds")
                     .header("X-Internal-Key", key)
@@ -40,14 +46,22 @@ class TradeRefundClient {
             if (response == null || !"0".equals(response.path("code").asText())) {
                 throw new BusinessException("AS50301", "退款服务未返回有效状态");
             }
-            return response.path("data").path("status").asText();
+            JsonNode data = response.path("data");
+            String status = data.path("status").asText();
+            BigDecimal actualAmount = data.hasNonNull("amount") && !data.path("amount").isNull()
+                    ? new BigDecimal(data.path("amount").asText())
+                    : null;
+            String refundNo = data.hasNonNull("refundNo") ? data.path("refundNo").asText(null) : null;
+            return new RefundResult(status, actualAmount, refundNo);
         } catch (RestClientResponseException e) {
             var error = e.getResponseBodyAs(JsonNode.class);
             String code = error == null ? "" : error.path("code").asText();
             if (java.util.Set.of("TR40020", "TR40921", "TR40922", "TR40923").contains(code)) {
-                return "REJECTED";
+                return new RefundResult("REJECTED", null, null);
             }
             throw e;
         }
     }
+
+    record RefundResult(String status, BigDecimal actualAmount, String refundNo) {}
 }

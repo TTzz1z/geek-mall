@@ -4,7 +4,13 @@
   "version": "0.1.0",
   "scripts": {
     "test": "playwright test",
-    "test:api": "playwright test --project=api"
+    "test:api": "playwright test --project=api",
+    "test:browser": "playwright test --project=mall-web --project=admin-web --project=mobile-uniapp --project=ops-screen",
+    "test:mall": "playwright test --project=mall-web",
+    "test:admin": "playwright test --project=admin-web",
+    "test:mobile": "playwright test --project=mobile-uniapp",
+    "test:ops": "playwright test --project=ops-screen",
+    "test:master": "playwright test --project=master"
   },
   "devDependencies": {
     "@playwright/test": "1.49.1"

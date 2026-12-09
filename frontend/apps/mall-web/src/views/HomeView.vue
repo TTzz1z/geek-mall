@@ -6,6 +6,7 @@ import type { ProductSummary } from '@geek-mall/api-types'
 import heroImage from '../assets/hero-geek-alpine.png'
 import { mallApi } from '../api'
 import { sellerLabelOf } from '../catalog'
+import { PROMOTION_DISCLOSURES, formatPrice } from '../utils/trade-helpers'
 
 type Floor = { code: string; title: string; subtitle: string; items: ProductSummary[]; kind?: string }
 type SeckillItem = { id: number; sessionCode: string; skuId: number; price: number; stockQty: number; startAt: string; endAt: string }
@@ -221,7 +222,9 @@ watch(() => home.value.heroes.length, () => {
   startHeroTimer()
 })
 
-onMounted(async () => {
+async function loadHome() {
+  loading.value = true
+  error.value = ''
   try {
     home.value = await loadFromCms()
   } catch {
@@ -234,7 +237,9 @@ onMounted(async () => {
     loading.value = false
     startHeroTimer()
   }
-})
+}
+
+onMounted(loadHome)
 
 onUnmounted(stopHeroTimer)
 </script>
@@ -243,9 +248,12 @@ onUnmounted(stopHeroTimer)
   <section
     class="hero"
     :style="{ backgroundImage: `url(${currentHero.coverUrl})` }"
+    aria-roledescription="carousel"
     aria-labelledby="hero-title"
     @mouseenter="stopHeroTimer"
     @mouseleave="startHeroTimer"
+    @focusin="stopHeroTimer"
+    @focusout="startHeroTimer"
   >
     <div class="hero-copy">
       <p>GEEK MALL · {{ home.source === 'cms' ? `CMS v${home.versionNo}` : 'SHOWCASE' }}</p>
@@ -274,8 +282,14 @@ onUnmounted(stopHeroTimer)
     </RouterLink>
   </nav>
 
-  <div v-if="loading" class="detail-state">正在载入首页精选…</div>
-  <div v-else-if="error" class="detail-state error" role="alert">{{ error }}</div>
+  <div v-if="loading" class="detail-state" aria-live="polite">正在载入首页精选…</div>
+  <div v-else-if="error" class="detail-state error" role="alert">
+    <p>{{ error }}</p>
+    <div class="retry-actions">
+      <button type="button" class="account-cta ghost" @click="loadHome">重新加载</button>
+      <RouterLink class="account-cta" to="/search">去逛逛全部商品</RouterLink>
+    </div>
+  </div>
 
   <template v-else>
     <section v-if="home.seckill" class="deals-section home-floor" aria-labelledby="floor-seckill">
@@ -284,6 +298,7 @@ onUnmounted(stopHeroTimer)
           <p>SECKILL</p>
           <h2 id="floor-seckill">{{ home.seckill.title }}</h2>
           <span class="floor-sub">{{ home.seckill.subtitle }}</span>
+          <p class="promo-disclosure">{{ PROMOTION_DISCLOSURES.seckill }}</p>
         </div>
         <RouterLink class="floor-more" to="/seckill">进入秒杀 <CaretRight :size="16" /></RouterLink>
       </div>
@@ -303,8 +318,8 @@ onUnmounted(stopHeroTimer)
             <span v-if="s.product" class="seller-tag mute">{{ sellerLabelOf(s.product) }}</span>
           </div>
           <footer>
-            <strong>¥{{ Number(s.price).toLocaleString() }}</strong>
-            <span v-if="s.product">原价 ¥{{ Number(s.product.minPrice).toLocaleString() }}</span>
+            <strong>{{ formatPrice(s.price) }}</strong>
+            <span v-if="s.product">原价 {{ formatPrice(s.product.minPrice) }}</span>
           </footer>
         </RouterLink>
         <div v-if="!home.seckill.sessions.length" class="empty-catalog"><p>当前暂无启用中的秒杀场次</p></div>
@@ -332,7 +347,7 @@ onUnmounted(stopHeroTimer)
             <span v-if="product.deliveryHint" class="seller-tag mute">{{ product.deliveryHint }}</span>
           </div>
           <footer>
-            <strong>¥{{ Number(product.minPrice).toLocaleString() }}</strong>
+            <strong>{{ formatPrice(product.minPrice) }}</strong>
             <span>{{ product.rating }} 分</span>
           </footer>
         </RouterLink>

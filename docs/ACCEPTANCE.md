@@ -18,20 +18,45 @@ $env:E2E_BASE_URL='http://127.0.0.1:8088'
 
 | 范围 | 实际断言 | 入口 |
 |---|---|---|
-| 交易主链 | 登录、搜索、加购、地址、结算预览和携带幂等键创建订单 | `scripts/e2e-core-flow.ps1`、`e2e/tests/api-core-flow.spec.ts` |
-| 模拟支付 | 创建 `SIMULATED` 支付并模拟回调；回查订单 `PAID`、支付单 `SUCCESS` | 同上 |
-| 支付后库存 | 正常路径断言 `DEDUCTED`；脚本把仍为 `RESERVED` 明确标记为待补偿状态，不把它伪装成已扣减 | 同上 |
-| 商家订单隔离 | 所属商家可见子订单；另一个商家列表不可见且详情为 404 | `MerchantOrderTenantIsolationTest`、两套 API smoke |
-| 售后最小流转 | 买家创建 `RETURN_REFUND`，所属商家审核，断言 `APPLIED -> APPROVED` 和状态日志 | 两套 API smoke |
-| 下单幂等与对象权限 | 同一幂等键的并发请求只产生一个订单；非本人订单不可见 | `scripts/concurrency-verify.ps1` |
-| 库存并发 | 20 个请求竞争 5 件库存，断言成功/不足数量、锁定量和日志数量，不允许意外线程异常 | `InventoryReservationConcurrencyTest`，由并发脚本精确调用 |
-| 支付回调幂等 | 相同签名回调重复执行，断言 replay 及订单、事件、库存/营销/积分副作用只处理一次 | `PaymentCallbackIdempotencyTest`，由并发脚本精确调用 |
-| AI 最小链路 | 至少一个成功 `tool.result`；有足够知识证据时 citation 非空；无 key 时断言可观察的规则降级 | 两套 API smoke 与 AI 单测 |
-| AI 护栏 | 硬预算、L4 工具注入、空搜索 replan、slots、grounding 和 cache | `backend/geek-ai/src/test/**` |
+| 交易主链与立即购买 | 登录、搜索、加购或 `BUY_NOW` 直买（不污染购物车）、地址、乱序防错报价、幂等下单与模拟支付 | `scripts/e2e-core-flow.ps1`、`e2e/tests/api-core-flow.spec.ts`、`DirectBuyNowCheckoutTest`、`CheckoutView.test.ts` |
+| 跨店多仓履约与退货归属 | 2 商家 3 履约单按 `(order_no, merchant_id, warehouse_id)` 分组与并发防重、部分发货门禁、仓审退货归属与超量拦截 | `CrossMerchantFulfillmentGroupingTest`、`FulfillmentAttributionTest`、`CrossMerchantFulfillmentIT`、`AftersaleWarehouseAttributionTest` |
+| 售后原生视图与按分守恒退款 | 3 件 100.00 分三次全退按分守恒（末件吸收尾差）、显式折让原因、累计退款封顶、结算幂等扣减、商城原生售后列表/详情/物流 | `RefundPolicyTest`、`AftersaleRefundLedgerTest`、`SettlementRefundIdempotencyTest`、`AftersaleViews.test.ts` |
+| 商家订单隔离与稳定分页 | 所属商家可见子订单（`maxSqlPerPage=3` 批量明细、10,000 子单 0 重漏/0 串店）；跨商家列表不可见且详情 404 | `MerchantOrderTenantIsolationTest`、`MerchantOrderPaginationTest`、`MerchantOrderPaginationBenchmarkIT` |
+| 检索对账、A/B、客服与经营指标 | ES ID 集合对账与别名原子切换、SHA-256 流量门槛 A/B、客服坐席原子容量与 SLA、`LIVE`/`SEED` 隔离日指标与大屏单源降级 | `SearchReconciliationRegressionTest`、`PageAbControllerTest`、`ServiceCenterConsistencyTest`、`AnalyticsMetricsTest`、`ops-screen` Vitest |
+| 身份权限、Cookie+CSRF 与 11 库最小权限 | 刷新轮换与复用整族吊销、登出/停用即时撤销、网关拦截 `/internal/` (`403 AU40304`)、Cookie+CSRF 校验、11 库 `geek_app_*`/`geek_mig_*` 97 项演练 | `AuthFlowIntegrationTest`、`GatewayAuthenticationFilterTest`、`admin-web` `session.test.ts`/`rbac.test.ts`、`scripts/mysql-least-privilege-drill.ps1` |
+| 下单幂等、库存并发与支付回调幂等 | 同一幂等键并发只产一单；20 请求竞争 5 件库存无超卖；重复支付回调副作用只处理一次 | `scripts/concurrency-verify.ps1`、`InventoryReservationConcurrencyTest`、`PaymentCallbackIdempotencyTest` |
+| AI 导购、字段门禁与检索评测 v3 | 实时 SKU 报价强路由（屏蔽文档历史价）、`FieldEvidenceGrounder` 字段级证据门禁、Token/成本预算护栏、v2/v3 冻结阈值留出集评测与红队用例 | `backend/geek-ai/src/test/**`、`RetrievalEvaluationV3IT`、`e2e/ai-redteam/cases.yaml`、`e2e/tests/api-core-flow.spec.ts` |
+| 四端浏览器 E2E 与全链路跨店主场景 | Playwright 真实 Chromium 覆盖商城/后台/H5/大屏交互，以及跨店多仓下单→分批发货→部分退款→客服/财务/大屏对账主场景 | `pnpm --dir e2e test:browser`、`pnpm --dir e2e test:master` |
+| 故障恢复、告警规则与数据库对账 | 7 真实进程隔离演练（支付后 Trade 崩溃、退款期 Settlement 中断、RabbitMQ 重启）、Prometheus 告警单测、16 项只读库不变量对账 | `scripts/service-recovery-check.py`、`promtool test rules`、`scripts/db-consistency-check.ps1` |
 
 `scripts/concurrency-verify.ps1` 会真正运行两个指定 Maven 测试，并把非零退出码计为失败；它不会仅引用历史 `mvn verify` 结果。
 
-## 五项任务验收追踪
+## 全项目升级验收追踪（Batches 00–11）
+
+本轮升级（分支 `codex/trade-consistency`）按 00–11 批顺序完成并逐批记录于 [全项目升级执行计划](../tasks/全项目升级执行计划.md)，完整逐模块盘点、三问产品证据与能力分级见 [发布验收一页摘要](release-acceptance-summary.md)。
+
+| 批次 | 核心变更与已执行验证 | 关键量化结果 / 边界 |
+|---|---|---|
+| 00 · 基线与工具校准 | 校准 `db-consistency-check.ps1`、`perf-run.ps1`；建立 606 受控文件阅读清单与 4 端只读冒烟基线 | 后端基线 Surefire 93/93、前端 Vitest 20/20、4 端 HTTP 200 |
+| 01 · 跨店履约与退货归属 | `V7` 唯一键 `(order_no, merchant_id, warehouse_id)`、按 `(merchantId, warehouseId)` 分组建单、部分发货门禁、仓审归属校验 | 2 店 3 履约单全链路与 V6→V7 升级在 MySQL 8.4 通过；已发货历史错单需业务授权处理（见 [recovery-rollout.md](recovery-rollout.md)） |
+| 02 · 立即购买与结算防竞态 | `BUY_NOW` 直通报价不读写购物车、`quoteSeq` 乱序丢弃、改项作废提交令牌、单意图复用幂等键 | `geek-trade` Surefire 25/25 + Failsafe 20/20；`mall-web` `CheckoutView.test.ts` 5/5；`mobile-uniapp` 同步对齐 |
+| 03 · 原生售后与按分守恒退款 | `RefundService` 行锁与末件尾差吸收、`Aftersale` `V3` / `Settlement` `V3` 幂等台账、`mall-web` 移除未注册 `<el-*>` | 3 件 100.00 分 3 次全退总额恰为 100.00；联合验证 56 Surefire + 24 Failsafe = 80/80 通过 |
+| 04 · 商品/搜索/营销/会员/客服 | 商品状态与多 SKU 投影、ES ID 对账与别名原子切换、SHA-256 流量门槛 A/B、会员资料去重、客服原子容量与 SLA | `geek-marketing` 含 `SeckillInventoryIT` 11/11；联合验证 72 Surefire + 32 Failsafe = 104/104 通过 |
+| 05 · 经营指标字典与大屏降级 | 发布 [metrics-dictionary.md](metrics-dictionary.md)；`Settlement` `V4` 隔离 `LIVE`/`SEED`，停止昨日结转冒充今日；`ops-screen` `Promise.allSettled` 独立降级 | `PAID_USERS` 正名为「支付用户数（去重）」；跨店订单平台 `1` vs 各店之和 `2` 可从明细重算 |
+| 06 · 四端任务驱动 UX 升级 | 共享包区分 `PICKING`（非缺货）与 `STOCKOUT_BLOCKED`；PC 键盘无障碍、H5 首两屏 7 卡 7 SPU 0 重叠、后台任务队列与大屏窄视口 | 前端 Vitest 55/55（覆盖 4 端）、4 端构建含 `build:mp-weixin` 通过；为工程走查，无外部真实用户/真机测试 |
+| 07 · 安全矩阵、Cookie+CSRF 与最小权限 | 发布 [security-access-matrix.md](security-access-matrix.md)；刷新轮换与复用整族吊销、网关阻断 `/internal/`、`admin-web` 零 `localStorage` 令牌、11 库最小权限 | `auth-system` + `gateway` 16/16；11 库最小权限演练 97/97 PASS；存量镜像 Trivy 基线及 `ChatWebSocketHandler` 越界项已登记 |
+| 08 · 分页重构、ID 安全与性能 | `DistributedId` 53 位 JS 安全 Snowflake（60k 双实例 0 碰撞）；商家子单分页 `maxSqlPerPage=3`；16 项只读库对账；前端路由分包 | 10,000 子单 p95 由 5,760.8ms 降至 66.56ms（`pageSize=20`）；`ops-screen`/`admin-web` 入口 JS 分别降至 20.57 kB / 20.15 kB |
+| 09 · AI 导购与检索评测 v3 | `FieldEvidenceGrounder` 字段门禁、实时 SKU 报价强路由、Token/成本预算护栏；保留 `retrieval-v2` 不变，新增 `retrieval-v3` | `geek-ai` Surefire 56/56 + Failsafe 18/18 = 74/74；原 12 题无答案留出集 FPR 降至 **0/12 (0.00% ≤ 20%)**，Recall 27/27；独立 v3 TEST 32 题 FPR **0/16**、Recall 16/16、E2E 准确率 30/32 (93.75%)、拒答 13/13（离线本地 BM25 + 字段门禁，`$0.00` / `0` 次远程付费 LLM） |
+| 10 · 构建发布、观测与故障恢复 | 对齐 `frontend/Dockerfile` 锁文件与 CI 5 套 Compose + `e2e-playwright`；零 PII 关联日志；`promtool` 与 7 进程故障演练 | `service-recovery-check.py` 3/3 PASS（139.48s，0 重复副作用）；Playwright `test:browser` 9/9 PASS |
+| 11 · 全链路跨店验收与发布文档 | 跨店 2 商 3 仓主场景全角色轮换、含单源故障/恢复演示、四端脱敏截图与一页发布验收摘要 | `test:api` **2/2** + `test:browser` **9/9** + `test:master` **1/1**（共 **12/12 PASS**）；`db-consistency-check.ps1` **16/16 PASS**；跨店 1 笔支付生成 2 子单 3 履约单、按分退款 `891.63` 守恒、越权退货 `403 AS40311` 拒绝、大屏单源 500 降级后自愈（见 [release-acceptance-summary.md](release-acceptance-summary.md)） |
+
+### Batch 09 检索与问答评测边界（离线/本地 vs 远程 LLM）
+
+详细数据与复现命令见 [检索评测 v3 说明](../backend/geek-ai/src/main/resources/eval/retrieval-v3.md)：
+- **离线/本地评测证据**：在真实 Testcontainers MySQL 8.4 + Elasticsearch 8.17.3 上使用 `BM25 (LEXICAL)` + `FieldEvidenceGrounder` 冻结配置执行，`0` 次远程付费 LLM 调用（真实账单 `$0.00`），本地宿主机未启动 Ollama。原 `retrieval-v2` 12 题无答案留出集误召回率由历史 BGE-M3 `4/12 (33.33%)` 与离线 BM25 `10/12 (83.33%)` 降至 **`0/12 (0.00%)`**；新增独立 `retrieval-v3` TEST 32 题无答案 FPR 为 **`0/16 (0.00%)`**、引用支持率 `18/18 (100%)`、端到端最终回答准确率 `30/32 (93.75%)`、安全拒答率 `13/13 (100%)`。
+- **远程 LLM 边界**：该结果验证的是检索接地、字段证据门禁、实时报价路由与本地确定性编排，不等同于对特定外部付费大模型 SLA 或长对话自由生成质量的线上评测；启用独立 Embedding 服务（如 `bge-m3`）时须按 `retrieval-v3.md` 在 DEV 集重新校准语义阈值。
+
+## 历史五项任务验收追踪（前置轮次）
 
 本次补齐工作的当前状态以 [执行清单](../tasks/todo.md) 和 [版本化证据](../tasks/evidence/m5-quality/verification.md) 为准。代码已提交到 [草稿 PR #1](https://github.com/TTzz1z/geek-mall/pull/1)，没有合并或部署。不能将全部任务描述为总验收通过：冻结 RAG TEST 的无答案候选误召回率为 33.3%，仍高于暂定 20% 门槛。
 
@@ -140,13 +165,14 @@ pnpm build
 Set-Location ..
 ```
 
-Compose、契约和 API 验收：
+Compose、契约、数据库对账、API 与浏览器验收：
 
 ```powershell
 docker compose -f docker-compose.yml config --quiet
 docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
 docker compose -f docker-compose.yml -f docker-compose.observability.yml config --quiet
 powershell -File scripts\contract-check.ps1
+powershell -File scripts\db-consistency-check.ps1
 
 $env:E2E_BASE_URL='http://127.0.0.1:8088'
 powershell -File scripts\e2e-core-flow.ps1
@@ -154,6 +180,14 @@ powershell -File scripts\concurrency-verify.ps1
 Set-Location e2e
 pnpm install --frozen-lockfile
 pnpm test:api
+pnpm test:browser
+pnpm test:master
+```
+
+隔离故障恢复与告警规则验证（使用一次性容器，不污染默认 Compose 数据卷）：
+
+```powershell
+python scripts\service-recovery-check.py
 ```
 
 ## 结果文件
@@ -168,14 +202,13 @@ pnpm test:api
 
 ## 未自动化覆盖
 
-- 浏览器级完整 UI E2E、视觉回归、跨浏览器交互和移动真机；
-- 真实微信/支付宝扣款、第三方支付网络回调、退款到账和税控电子发票；
-- 退货物流、仓库收货、换货/维修和完整履约；
-- 生产容量、长时间稳定性、故障注入、多活容灾和备份恢复目标；
-- 外部 LLM 的 SLA、全量答案质量、Milvus 写入/召回与更大规模 OCR 质量；
-- CMS、秒杀、结算、提现、客服等全部业务能力的端到端闭环；
-- 公网入口、TLS/WAF、密钥轮换、合规和安全渗透测试。
+- 跨浏览器矩阵（Firefox/WebKit）、像素级视觉回归与移动真机/微信小程序真机环境（当前浏览器 E2E 基于 Chromium 桌面与 `375x812` 模拟视口）；
+- 真实微信/支付宝扣款、第三方支付网络回调、真实资金退款到账与税控电子发票；
+- 真实仓储 WMS、第三方退货物流承运商联调、换货与维修闭环；
+- 生产级高并发容量、长时间稳定性、多活容灾与异地备份恢复目标（RPO/RTO）；
+- 外部付费 LLM 的长期 SLA、开放域自由生成评测、Milvus 生产向量写入/召回与大规模 OCR 质量；
+- 公网入口、TLS/WAF、密钥轮换、合规审计与完整渗透测试（已识别的 `ChatWebSocketHandler` 鉴权与存量镜像基线漏洞需在对外共享前治理）。
 
 ## 判定边界
 
-支付验收仅使用 `SIMULATED`。AI 无 key 时只验证规则编排和本地降级，不代表远程模型已经验证。API smoke 不启动浏览器，也不等价于 UI 可用性验收。JMeter 文件只是可运行的 smoke 计划，不能据此宣称生产级性能。
+支付与退款验收仅使用 `SIMULATED` 通道。Batch 09 检索与问答评测为离线/本地 `BM25 + FieldEvidenceGrounder` 验证（`0` 次付费远程 LLM 调用），无外部 LLM Key 时验证的是规则编排与可观察降级，不代表远程大模型质量或 SLA 已验证。Playwright `test:browser` 与 `test:master` 验证的是 Chromium 桌面与模拟移动视口下的核心端到端任务，不等价于真机兼容性或真实用户可用性测试。JMeter 与单机压测结果仅用于同机回归对比，不能据此宣称生产级容量。

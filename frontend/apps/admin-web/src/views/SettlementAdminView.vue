@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { adminApi } from '../api'
-import { formatAdminTime, statusLabel, statusTone } from '../status'
+import { formatAdminTime, formatCny, formatNumber, statusLabel, statusTone } from '../status'
 
 const tab = ref<'settlements' | 'withdrawals'>('settlements')
 const settlements = ref<any[]>([])
@@ -111,13 +111,13 @@ onMounted(load)
           </template>
         </el-table-column>
         <el-table-column prop="income" label="收入" width="110" align="right">
-          <template #default="{ row }"><span class="mono">{{ Number(row.income || 0).toLocaleString() }}</span></template>
+          <template #default="{ row }"><span class="mono">{{ formatNumber(row.income || 0, { maximumFractionDigits: 2 }) }}</span></template>
         </el-table-column>
         <el-table-column prop="commission" label="佣金" width="100" align="right">
-          <template #default="{ row }"><span class="mono">{{ Number(row.commission || 0).toLocaleString() }}</span></template>
+          <template #default="{ row }"><span class="mono">{{ formatNumber(row.commission || 0, { maximumFractionDigits: 2 }) }}</span></template>
         </el-table-column>
         <el-table-column prop="payable" label="应结" width="110" align="right">
-          <template #default="{ row }"><strong class="mono">{{ Number(row.payable || 0).toLocaleString() }}</strong></template>
+          <template #default="{ row }"><strong class="mono">{{ formatNumber(row.payable || 0, { maximumFractionDigits: 2 }) }}</strong></template>
         </el-table-column>
         <el-table-column label="状态" width="110" align="center">
           <template #default="{ row }">
@@ -140,7 +140,7 @@ onMounted(load)
           <template #default="{ row }"><span class="mono">{{ row.merchantId }}</span></template>
         </el-table-column>
         <el-table-column prop="amount" label="金额" width="120" align="right">
-          <template #default="{ row }"><strong class="mono">¥{{ Number(row.amount || 0).toLocaleString() }}</strong></template>
+          <template #default="{ row }"><strong class="mono">{{ formatCny(row.amount || 0) }}</strong></template>
         </el-table-column>
         <el-table-column label="状态" width="110" align="center">
           <template #default="{ row }">

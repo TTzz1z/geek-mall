@@ -1,8 +1,9 @@
 package com.geekmall.aftersale;
 
 import com.geekmall.common.api.ApiResponse;
-import com.geekmall.common.api.BusinessException;
+import com.geekmall.common.security.InternalServiceAccess;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -22,13 +23,12 @@ class AftersaleInternalController {
 
     @PostMapping("/{no}/warehouse-receive")
     @Transactional
-    ApiResponse<Map<String, Object>> warehouseReceive(@RequestHeader("X-Internal-Key") String key,
+    ApiResponse<Map<String, Object>> warehouseReceive(@RequestHeader(value = "X-Internal-Key", required = false) String key,
                                                       @PathVariable String no,
+                                                      @Valid @RequestBody WarehouseReceiveRequest body,
                                                       HttpServletRequest r) {
-        if (!internalKey.equals(key)) {
-            throw new BusinessException("AU40304", "内部服务凭证无效");
-        }
-        return ApiResponse.success(aftersales.receiveWarehouse(no, "WAREHOUSE", 0L),
+        InternalServiceAccess.require(key, internalKey);
+        return ApiResponse.success(aftersales.receiveWarehouse(no, body),
                 String.valueOf(r.getAttribute("requestId")));
     }
 }

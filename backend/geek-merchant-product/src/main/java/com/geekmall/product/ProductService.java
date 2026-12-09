@@ -210,7 +210,7 @@ class ProductService {
                 FROM product_spu p JOIN product_category c ON c.id=p.category_id JOIN product_brand b ON b.id=p.brand_id
                 JOIN shop s ON s.id=p.shop_id LEFT JOIN product_spu_detail d ON d.spu_id=p.id WHERE p.id=?
                 """, id);
-        boolean publicVisible = "ON_SALE".equals(product.get("saleStatus"));
+        boolean publicVisible = "APPROVED".equals(product.get("auditStatus")) && "ON_SALE".equals(product.get("saleStatus"));
         boolean owner = principal != null && principal.merchantId() != null && principal.merchantId() == number(product.get("merchantId"));
         boolean admin = principal != null && (principal.hasRole("SYSTEM_ADMIN") || principal.hasRole("PRODUCT_ADMIN"));
         if (!publicVisible && !owner && !admin) throw new BusinessException("PD40401", "商品不存在或未上架");
@@ -342,7 +342,7 @@ class ProductService {
         }
     }
 
-    /** Keep SKU IDs stable for on-sale products; update first SKU (or match by skuCode). */
+    /** Keep existing SKU IDs stable for on-sale products; match by skuCode or update primary SKU. */
     private void patchApprovedSkus(long spuId, ProductController.ProductRequest body) {
         if (body.skus() == null || body.skus().isEmpty()) {
             throw new BusinessException("PD40003", "至少需要一个 SKU");
@@ -352,19 +352,31 @@ class ProductService {
             replaceProductChildren(spuId, body);
             return;
         }
-        var first = body.skus().get(0);
-        Long targetId = number(existing.get(0).get("id"));
+        Map<String, Long> existingByCode = new HashMap<>();
         for (var row : existing) {
-            if (first.skuCode() != null && first.skuCode().equals(String.valueOf(row.get("skuCode")))) {
-                targetId = number(row.get("id"));
-                break;
+            existingByCode.put(String.valueOf(row.get("skuCode")), number(row.get("id")));
+        }
+        for (int i = 0; i < body.skus().size(); i++) {
+            var sku = body.skus().get(i);
+            Long targetId = sku.skuCode() != null ? existingByCode.get(sku.skuCode()) : null;
+            if (targetId == null && i == 0 && body.skus().size() == 1) {
+                targetId = number(existing.get(0).get("id"));
+            }
+            if (targetId != null) {
+                jdbc.update("""
+                        UPDATE product_sku SET sku_code=?,barcode=?,sale_price=?,market_price=?,cost_price=?,
+                        weight=?,volume=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND spu_id=?
+                        """, sku.skuCode(), sku.barcode(), sku.salePrice(), sku.marketPrice(), sku.costPrice(),
+                        sku.weight(), sku.volume(), targetId, spuId);
+            } else {
+                long skuId = DistributedId.next();
+                jdbc.update("""
+                        INSERT INTO product_sku(id,spu_id,sku_code,barcode,sale_price,market_price,cost_price,weight,volume,status,created_at,updated_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,'ENABLED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                        """, skuId, spuId, sku.skuCode(), sku.barcode(), sku.salePrice(), sku.marketPrice(),
+                        sku.costPrice(), sku.weight(), sku.volume());
             }
         }
-        jdbc.update("""
-                UPDATE product_sku SET sku_code=?,barcode=?,sale_price=?,market_price=?,cost_price=?,
-                weight=?,volume=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND spu_id=?
-                """, first.skuCode(), first.barcode(), first.salePrice(), first.marketPrice(), first.costPrice(),
-                first.weight(), first.volume(), targetId, spuId);
         var prices = jdbc.queryForList("SELECT sale_price FROM product_sku WHERE spu_id=? AND status='ENABLED'", spuId);
         BigDecimal min = null, max = null;
         for (var p : prices) {
@@ -579,7 +591,7 @@ class ProductService {
     @Transactional
     int reindexAll(){var ids=jdbc.queryForList("SELECT id FROM product_spu WHERE audit_status='APPROVED' AND sale_status='ON_SALE'",Long.class);ids.forEach(id->event(id,"product.spu.on-sale.v1"));return ids.size();}
     int retryOutbox(){return jdbc.update("UPDATE event_outbox SET status='PENDING',next_retry_at=CURRENT_TIMESTAMP WHERE status='FAILED'");}
-    List<Map<String,Object>> allSearchDocuments(){var ids=jdbc.queryForList("SELECT id FROM product_spu WHERE audit_status='APPROVED' AND sale_status='ON_SALE'",Long.class);return ids.stream().map(this::searchDocument).toList();}
+    List<Map<String,Object>> allSearchDocuments(){var ids=jdbc.queryForList("SELECT p.id FROM product_spu p JOIN shop s ON s.id=p.shop_id WHERE p.audit_status='APPROVED' AND p.sale_status='ON_SALE' AND s.status='ENABLED' ORDER BY p.id",Long.class);return ids.stream().map(this::searchDocument).toList();}
 
     private void owner(long id){Long merchant=jdbc.query("SELECT merchant_id FROM product_spu WHERE id=?",rs->rs.next()?rs.getLong(1):null,id);if(merchant==null)throw new BusinessException("PD40401","商品不存在");TenantContext.assertAccessible(merchant);}
 
@@ -720,12 +732,12 @@ class ProductService {
     private static void uploadAudit(long spuId,long uploaderId,String uploadKind,DocumentStorageService.StoredObject stored,String requestId){LOGGER.info("product_file_upload spu_id={} uploader_id={} upload_kind={} file_type={} file_size={} object_path={} request_id={}",spuId,uploaderId,uploadKind,stored.contentType(),stored.size(),stored.objectPath(),requestId);}
     private void event(long id,String type){String eventId=UUID.randomUUID().toString();Map<String,Object> product=searchDocument(id);Map<String,Object> envelope=Map.of("eventId",eventId,"eventType",type,"occurredAt",Instant.now().toString(),"producer","geek-merchant-product","aggregateId",String.valueOf(id),"version",1,"payload",product);jdbc.update("INSERT INTO event_outbox(id,event_id,aggregate_type,aggregate_id,event_type,payload_json,status,created_at) VALUES(?,?,?,?,?,?,'PENDING',CURRENT_TIMESTAMP)",DistributedId.next(),eventId,"PRODUCT_SPU",String.valueOf(id),type,json(envelope));}
     Map<String,Object> searchDocument(long id){
-        Map<String,Object>d=one("SELECT p.id,p.title,p.subtitle,p.category_id AS categoryId,c.category_name AS categoryName,p.brand_id AS brandId,b.brand_name AS brandName,p.shop_id AS shopId,s.shop_name AS shopName,s.shop_type AS shopType,p.min_price AS minPrice,p.max_price AS maxPrice,p.cover_url AS coverUrl,p.sales_count AS salesCount,p.rating,p.source_type AS sourceType,p.audit_status AS auditStatus,p.sale_status AS saleStatus FROM product_spu p JOIN product_category c ON c.id=p.category_id JOIN product_brand b ON b.id=p.brand_id JOIN shop s ON s.id=p.shop_id WHERE p.id=?",id);
+        Map<String,Object>d=one("SELECT p.id,p.title,p.subtitle,p.category_id AS categoryId,c.category_name AS categoryName,c.path AS categoryPath,p.brand_id AS brandId,b.brand_name AS brandName,p.shop_id AS shopId,s.shop_name AS shopName,s.shop_type AS shopType,p.min_price AS minPrice,p.max_price AS maxPrice,p.cover_url AS coverUrl,p.sales_count AS salesCount,p.rating,p.source_type AS sourceType,p.audit_status AS auditStatus,p.sale_status AS saleStatus FROM product_spu p JOIN product_category c ON c.id=p.category_id JOIN product_brand b ON b.id=p.brand_id JOIN shop s ON s.id=p.shop_id WHERE p.id=?",id);
         enrichSeller(d);
         d.put("attributes",jdbc.queryForList("SELECT a.attr_name AS name,v.value_text AS value,a.searchable FROM product_spu_attr_value v JOIN product_attr a ON a.id=v.attr_id WHERE v.spu_id=?",id));
         return d;
     }
-    private Map<String,Object> one(String sql,Object...args){var list=jdbc.queryForList(sql,args);if(list.isEmpty())throw new BusinessException("PD40401","数据不存在");return new LinkedHashMap<>(list.getFirst());}
+    private Map<String,Object> one(String sql,Object...args){var list=jdbc.queryForList(sql,args);if(list.isEmpty())throw new BusinessException("PD40401","数据不存在");return list.getFirst();}
     private String json(Object value){try{return mapper.writeValueAsString(value);}catch(JsonProcessingException e){throw new IllegalStateException(e);}}
     private static long number(Object value){return ((Number)value).longValue();}
 }

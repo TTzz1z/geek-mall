@@ -6,6 +6,7 @@ import { mallApi } from '../api'
 import { addressApi, marketingApi } from '../api/phase4'
 import { authPath, isLoggedIn } from '../auth'
 import { sellerLabelOf } from '../catalog'
+import { PROMOTION_DISCLOSURES, focusActionable, formatPrice } from '../utils/trade-helpers'
 
 type SeckillItem = {
   id: number
@@ -44,9 +45,12 @@ const router = useRouter()
 const sessions = ref<SeckillCard[]>([])
 const addresses = ref<Array<{ id: number; receiver: string; regionName: string; detail: string; isDefault?: boolean }>>([])
 const addressId = ref<number | null>(null)
+const addressSelectRef = ref<HTMLSelectElement | null>(null)
+const noticeErrorRef = ref<HTMLElement | null>(null)
 const loading = ref(true)
 const error = ref('')
 const notice = ref('')
+const noticeIsError = ref(false)
 const buying = ref(false)
 const guest = ref(!isLoggedIn())
 
@@ -95,12 +99,15 @@ async function load() {
 
 async function buy(row: SeckillCard) {
   notice.value = ''
+  noticeIsError.value = false
   if (!isLoggedIn()) {
     router.push(authPath('login', { reason: 'seckill', redirect: '/seckill' }))
     return
   }
   if (!addressId.value) {
     notice.value = '请先选择收货地址，或到「地址簿」新增地址'
+    noticeIsError.value = true
+    await focusActionable(() => addressSelectRef.value, () => noticeErrorRef.value)
     return
   }
   buying.value = true
@@ -109,6 +116,8 @@ async function buy(row: SeckillCard) {
     notice.value = `秒杀请求已提交：${result.status}${result.tradeOrderNo ? '，订单号 ' + result.tradeOrderNo : ''}。稍后可在订单中心查看。`
   } catch (e) {
     notice.value = e instanceof Error ? e.message : '秒杀失败'
+    noticeIsError.value = true
+    await focusActionable(() => noticeErrorRef.value)
   } finally {
     buying.value = false
   }
@@ -124,17 +133,21 @@ onMounted(load)
         <p>SECKILL</p>
         <h2>限时特惠</h2>
         <span class="floor-sub">与首页「限时秒杀」同一场次 · 库存实时同步</span>
+        <p class="promo-disclosure">{{ PROMOTION_DISCLOSURES.seckill }}</p>
       </div>
     </div>
 
-    <p v-if="loading" class="seckill-status">加载中…</p>
-    <p v-else-if="error" class="seckill-status error">{{ error }}</p>
+    <p v-if="loading" class="seckill-status" aria-live="polite">加载中…</p>
+    <div v-else-if="error" class="seckill-status error" role="alert">
+      <p>{{ error }}</p>
+      <button type="button" class="account-cta ghost" @click="load">重试</button>
+    </div>
 
     <template v-else>
       <div v-if="!guest" class="seckill-toolbar">
-        <label>
+        <label for="seckill-address">
           收货地址
-          <select v-model="addressId">
+          <select id="seckill-address" ref="addressSelectRef" v-model="addressId">
             <option :value="null" disabled>请选择地址</option>
             <option v-for="a in addresses" :key="a.id" :value="a.id">
               {{ a.receiver }} · {{ a.regionName }}{{ a.detail }}
@@ -147,7 +160,14 @@ onMounted(load)
         浏览秒杀商品无需登录；下单请先
         <RouterLink :to="authPath('login', { reason: 'seckill', redirect: '/seckill' })">登录</RouterLink>
       </p>
-      <p v-if="notice" class="seckill-notice">{{ notice }}</p>
+      <p
+        v-if="notice"
+        ref="noticeErrorRef"
+        :class="noticeIsError ? 'inline-error' : 'seckill-notice'"
+        :role="noticeIsError ? 'alert' : 'status'"
+        :aria-live="noticeIsError ? undefined : 'polite'"
+        tabindex="-1"
+      >{{ notice }}</p>
 
       <div class="product-grid home-grid">
         <article v-for="s in sessions" :key="`${s.id}-${s.skuId}`" class="product-tile seckill-product">
@@ -163,8 +183,8 @@ onMounted(load)
             <span v-if="s.sessionCode" class="seller-tag mute">{{ s.sessionCode }}</span>
           </div>
           <footer>
-            <strong>¥{{ Number(s.price).toLocaleString() }}</strong>
-            <span v-if="s.product">原价 ¥{{ Number(s.product.minPrice).toLocaleString() }}</span>
+            <strong>{{ formatPrice(s.price) }}</strong>
+            <span v-if="s.product">原价 {{ formatPrice(s.product.minPrice) }}</span>
           </footer>
           <button type="button" class="seckill-buy" :disabled="buying" @click="buy(s)">
             {{ guest ? '登录后秒杀' : '立即秒杀' }}

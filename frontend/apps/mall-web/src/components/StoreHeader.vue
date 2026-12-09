@@ -70,6 +70,15 @@ function onDocumentPointerDown(event: PointerEvent) {
   if (root && target && !root.contains(target)) closeAccountMenu()
 }
 
+function onDocumentKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    activeMenu.value = null
+    activeSub.value = null
+    closeAccountMenu()
+    drawerOpen.value = false
+  }
+}
+
 function toggleAccountMenu() {
   if (!loggedIn.value) {
     router.push(authPath('login'))
@@ -95,6 +104,7 @@ async function logout() {
 onMounted(async () => {
   syncAuth()
   document.addEventListener('pointerdown', onDocumentPointerDown)
+  document.addEventListener('keydown', onDocumentKeyDown)
   cartSummary.refresh()
   try {
     const tree = await mallApi.request<Array<{ id: number; name: string }>>('/api/v1/products/categories/tree')
@@ -106,6 +116,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentPointerDown)
+  document.removeEventListener('keydown', onDocumentKeyDown)
 })
 
 watch(() => router.currentRoute.value.fullPath, () => {
@@ -524,6 +535,7 @@ function search() {
           <button
             type="button"
             class="account-menu-trigger"
+            aria-haspopup="menu"
             :aria-expanded="accountOpen"
             :aria-label="loggedIn ? '账户菜单' : '登录或注册'"
             @click="toggleAccountMenu"

@@ -16,12 +16,18 @@ import java.util.Comparator;
 @Service
 class RetrievalEvaluation {
     private final HybridRagService rag;
+    private final ObjectMapper mapper;
     private final List<Judgment> dataset;
 
     RetrievalEvaluation(HybridRagService rag, ObjectMapper mapper) throws IOException {
         this.rag = rag;
-        try (var input = new ClassPathResource("eval/retrieval-v2.json").getInputStream()) {
-            dataset = mapper.readValue(input, new TypeReference<>() {});
+        this.mapper = mapper;
+        this.dataset = loadDataset("eval/retrieval-v2.json");
+    }
+
+    private List<Judgment> loadDataset(String path) throws IOException {
+        try (var input = new ClassPathResource(path).getInputStream()) {
+            return mapper.readValue(input, new TypeReference<>() {});
         }
     }
 
@@ -30,17 +36,30 @@ class RetrievalEvaluation {
     }
 
     Map<String, Object> evaluate(int k, String split) {
+        return evaluateDataset("retrieval-v2", dataset, k, split);
+    }
+
+    Map<String, Object> evaluateV3(int k, String split) throws IOException {
+        return evaluateDataset("retrieval-v3", loadDataset("eval/retrieval-v3.json"), k, split);
+    }
+
+    Map<String, Object> evaluateDataset(String datasetName, List<Judgment> items, int k, String split) {
         if (!List.of("DEV", "TEST").contains(split)) throw new BusinessException("AI40006", "评测 split 必须是 DEV 或 TEST");
         if (!rag.indexingComplete()) throw new BusinessException("AI50315", "索引重建尚未完成");
         int limit = Math.max(1, Math.min(20, k));
-        var selected = dataset.stream().filter(test -> split.equals(test.split())).toList();
+        var selected = items.stream().filter(test -> split.equals(test.split())).toList();
         var details = new ArrayList<Map<String, Object>>();
         var answerable = new ArrayList<Scores>();
         var latencies = new ArrayList<Double>();
         int noAnswer = 0, falsePositives = 0, scopeViolations = 0, versionViolations = 0;
+        int positiveHits = 0, totalCitations = 0, supportedCitations = 0;
         for (var test : selected) {
             long started = System.nanoTime();
-            var citations = rag.retrieveForEvaluation(test.query(), limit, test.scope());
+            var assessment = rag.retrieveForEvaluationWithAssessment(test.query(), limit, test.scope());
+            var citations = assessment != null ? assessment.citations()
+                    : rag.retrieveForEvaluation(test.query(), limit, test.scope());
+            String missingField = assessment != null ? assessment.missingField() : null;
+            List<String> rejectedReasons = assessment != null ? assessment.rejectedReasons() : List.of();
             double latency = (System.nanoTime() - started) / 1_000_000.0;
             latencies.add(latency);
             var sources = citations.stream().map(HybridRagService.Citation::sourceId).toList();
@@ -48,7 +67,16 @@ class RetrievalEvaluation {
             if (test.relevance().isEmpty()) {
                 noAnswer++;
                 if (!sources.isEmpty()) falsePositives++;
-            } else answerable.add(score);
+            } else {
+                answerable.add(score);
+                if (score.recall() >= 1.0 - 1e-9) positiveHits++;
+            }
+            for (var c : citations) {
+                totalCitations++;
+                if (FieldEvidenceGrounder.supports(test.query(), test.scope(), c)) {
+                    supportedCitations++;
+                }
+            }
             scopeViolations += (int) citations.stream().filter(c -> !test.scope().equals(c.debug().get("scope"))).count();
             if (test.expectedVersions() != null) {
                 versionViolations += (int) citations.stream().filter(c -> test.expectedVersions().containsKey(c.sourceId())
@@ -62,6 +90,8 @@ class RetrievalEvaluation {
             detail.put("relevance", test.relevance());
             detail.put("rationale", test.rationale());
             detail.put("retrieved", sources);
+            detail.put("missingField", missingField);
+            detail.put("rejectedReasons", rejectedReasons);
             detail.put("versions", citations.stream().map(c -> c.sourceId() + ":" + c.versionNo()).toList());
             detail.put("latencyMs", latency);
             detail.put("scores", score);
@@ -71,32 +101,50 @@ class RetrievalEvaluation {
         double recall = answerable.stream().mapToDouble(Scores::recall).average().orElse(0);
         double mrr = answerable.stream().mapToDouble(Scores::mrr).average().orElse(0);
         double ndcg = answerable.stream().mapToDouble(Scores::ndcg).average().orElse(0);
+        double p50 = latencies.isEmpty() ? 0 : latencies.get((int) Math.ceil(latencies.size() * 0.50) - 1);
         double p95 = latencies.isEmpty() ? 0 : latencies.get((int) Math.ceil(latencies.size() * 0.95) - 1);
+        double meanLatency = latencies.stream().mapToDouble(Double::doubleValue).average().orElse(0);
         double falsePositiveRate = noAnswer == 0 ? 0 : falsePositives / (double) noAnswer;
+        double citationSupportRate = totalCitations == 0 ? 1.0 : supportedCitations / (double) totalCitations;
         var report = new LinkedHashMap<String, Object>();
-        report.put("dataset", "retrieval-v2");
+        report.put("dataset", datasetName);
         report.put("split", split);
         report.put("model", rag.embeddingModel());
         report.put("k", limit);
         report.put("answerableCases", answerable.size());
+        report.put("positiveExactHits", positiveHits);
         report.put("noAnswerCases", noAnswer);
+        report.put("noAnswerFalsePositives", falsePositives);
         report.put("recall", recall);
         report.put("mrr", mrr);
         report.put("ndcg", ndcg);
+        report.put("p50LatencyMs", p50);
         report.put("p95LatencyMs", p95);
+        report.put("meanLatencyMs", meanLatency);
         report.put("noAnswerFalsePositiveRate", falsePositiveRate);
+        report.put("totalCitations", totalCitations);
+        report.put("supportedCitations", supportedCitations);
+        report.put("citationSupportRate", citationSupportRate);
         report.put("scopeViolations", scopeViolations);
         report.put("versionViolations", versionViolations);
-        report.put("configuration", Map.of("candidateMultiplier", 4, "sourceDeduplication", "sourceId within requested PUBLIC scope",
-                "fusion", "RRF-60", "semanticSimilarity", rag.minimumSimilarity() > 0 ? rag.minimumSimilarity() : 0.45,
-                "semanticAdmissionRequired", rag.minimumSimilarity() > 0, "dimensions", EmbeddingClient.DIMENSIONS));
+        var configMap = new LinkedHashMap<String, Object>();
+        configMap.put("candidateMultiplier", 4);
+        configMap.put("sourceDeduplication", "sourceId within requested PUBLIC scope");
+        configMap.put("fusion", "RRF-60");
+        configMap.put("semanticSimilarity", rag.minimumSimilarity() > 0 ? rag.minimumSimilarity() : 0.45);
+        configMap.put("semanticAdmissionRequired", rag.minimumSimilarity() > 0);
+        configMap.put("fieldGroundingEnabled", rag.fieldGroundingEnabled());
+        configMap.put("minFallbackCoverage", rag.minFallbackCoverage());
+        configMap.put("minLexicalScore", rag.minLexicalScore());
+        configMap.put("dimensions", EmbeddingClient.DIMENSIONS);
+        report.put("configuration", configMap);
         report.put("index", rag.indexStatus());
         report.put("thresholdStatus", "PROVISIONAL_PRE_EXPERIMENT_NOT_BASELINE_CALIBRATED");
         report.put("thresholds", Map.of("recallMin", 0.80, "mrrMin", 0.70, "ndcgMin", 0.75,
                 "p95LatencyMsMax", 2000, "noAnswerFalsePositiveRateMax", 0.20, "scopeViolationsMax", 0, "versionViolationsMax", 0));
         report.put("passesProvisionalThresholds", recall >= 0.80 && mrr >= 0.70 && ndcg >= 0.75 && p95 <= 2000
                 && falsePositiveRate <= 0.20 && scopeViolations == 0 && versionViolations == 0);
-        report.put("limitations", "基于种子语料合成并标注的问题，尚无独立人工复核；仅覆盖3个来源、6个分块；DEV/TEST按问题固定划分，非独立文档泛化验证。无答案检索结果仅表示候选误召回，不表示模型已编造答案。");
+        report.put("limitations", "基于合成并标注的问题集；未连接付费远程LLM与本地Ollama时仅代表离线BM25+字段证据门禁与本地受控编排结果。");
         report.put("details", details);
         return report;
     }
@@ -125,6 +173,8 @@ class RetrievalEvaluation {
     }
 
     record Judgment(String id, String split, String category, String scope, String query, Map<String, Integer> relevance,
-                    Map<String, String> expectedVersions, String rationale) {}
+                    Map<String, String> expectedVersions, String rationale,
+                    String expectedAction, String requiredField, List<String> expectedTerms,
+                    List<String> forbiddenTerms, String annotationProvenance) {}
     record Scores(double recall, double mrr, double ndcg) {}
 }

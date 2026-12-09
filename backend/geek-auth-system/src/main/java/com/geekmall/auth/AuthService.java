@@ -5,6 +5,8 @@ import com.geekmall.common.domain.DistributedId;
 import com.geekmall.common.security.AuthAccessKeys;
 import com.geekmall.common.security.AuthPrincipal;
 import com.geekmall.common.security.JwtService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -12,11 +14,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +24,8 @@ import java.util.UUID;
 
 @Service
 class AuthService {
+    private static final Logger log = LoggerFactory.getLogger(AuthService.class);
+
     private final JdbcTemplate jdbc;
     private final JwtService jwtService;
     private final AuthProperties properties;
@@ -58,17 +59,15 @@ class AuthService {
             throw new BusinessException("AU40102", "用户名或密码错误");
         }
         AuthPrincipal principal = loadPrincipal(user);
-        String refreshToken = UUID.randomUUID() + "." + UUID.randomUUID();
+        String normalizedDevice = normalizeDevice(deviceId);
+        Instant now = Instant.now();
+        String refreshToken = AuthCookieSupport.secureRandomToken();
         jdbc.update("""
                 INSERT INTO sys_refresh_token(id, user_id, token_hash, device_id, audience, expires_at, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, UUID.randomUUID().toString(), user.id(), sha256(refreshToken), normalizeDevice(deviceId),
-                principal.audience(), Timestamp.from(Instant.now().plus(properties.refreshTtl())), Timestamp.from(Instant.now()));
-        jdbc.update("""
-                INSERT INTO sys_operation_log(id, user_id, module, action, target_id, request_id, created_at)
-                VALUES (?, ?, 'AUTH', 'LOGIN', ?, ?, ?)
-                """, UUID.randomUUID().toString(), user.id(), normalizeDevice(deviceId), requestId,
-                Timestamp.from(Instant.now()));
+                """, UUID.randomUUID().toString(), user.id(), AuthCookieSupport.sha256(refreshToken), normalizedDevice,
+                principal.audience(), Timestamp.from(now.plus(properties.refreshTtl())), Timestamp.from(now));
+        audit(user.id(), "AUTH", "LOGIN", normalizedDevice, requestId, now);
         return tokens(principal, refreshToken);
     }
 
@@ -97,46 +96,88 @@ class AuthService {
             throw new BusinessException("AU40901", "用户名已被注册");
         }
         jdbc.update("INSERT INTO sys_user_role(user_id, role_id) VALUES (?, 30)", userId);
-        jdbc.update("""
-                INSERT INTO sys_operation_log(id, user_id, module, action, target_id, request_id, created_at)
-                VALUES (?, ?, 'AUTH', 'REGISTER', ?, ?, ?)
-                """, UUID.randomUUID().toString(), userId, normalized, requestId, Timestamp.from(now));
+        audit(userId, "AUTH", "REGISTER", normalized, requestId, now);
         return login(normalized, password, deviceId, requestId);
     }
 
-    @Transactional
-    TokenPair refresh(String refreshToken) {
+    @Transactional(noRollbackFor = BusinessException.class)
+    TokenPair refresh(String refreshToken, String requestId) {
+        if (refreshToken == null || refreshToken.isBlank()) {
+            throw new BusinessException("AU40103", "刷新凭证无效");
+        }
         RefreshRow refresh;
         try {
             refresh = jdbc.queryForObject("""
-                    SELECT rt.user_id, rt.audience, rt.expires_at, u.username, u.user_type, u.status,
-                           u.password_hash, mu.merchant_id, mu.shop_id
+                    SELECT rt.id, rt.user_id, rt.device_id, rt.audience, rt.expires_at, rt.revoked_at,
+                           u.username, u.user_type, u.status, u.password_hash, mu.merchant_id, mu.shop_id
                     FROM sys_refresh_token rt
                     JOIN sys_user u ON u.id = rt.user_id
                     LEFT JOIN merchant_user mu ON mu.sys_user_id = u.id AND mu.status = 'ENABLED'
-                    WHERE rt.token_hash = ? AND rt.revoked_at IS NULL
-                    """, (rs, rowNum) -> new RefreshRow(
-                    rs.getLong("user_id"), rs.getString("audience"), rs.getTimestamp("expires_at").toInstant(),
-                    new UserRow(rs.getLong("user_id"), rs.getString("username"), rs.getString("password_hash"),
-                            rs.getString("user_type"), rs.getString("status"), nullableLong(rs, "merchant_id"),
-                            nullableLong(rs, "shop_id"))), sha256(refreshToken));
+                    WHERE rt.token_hash = ?
+                    """, (rs, rowNum) -> {
+                Timestamp revokedTs = rs.getTimestamp("revoked_at");
+                return new RefreshRow(
+                        rs.getString("id"),
+                        rs.getLong("user_id"),
+                        rs.getString("device_id"),
+                        rs.getString("audience"),
+                        rs.getTimestamp("expires_at").toInstant(),
+                        revokedTs == null ? null : revokedTs.toInstant(),
+                        new UserRow(rs.getLong("user_id"), rs.getString("username"), rs.getString("password_hash"),
+                                rs.getString("user_type"), rs.getString("status"), nullableLong(rs, "merchant_id"),
+                                nullableLong(rs, "shop_id")));
+            }, AuthCookieSupport.sha256(refreshToken));
         } catch (EmptyResultDataAccessException exception) {
             throw new BusinessException("AU40103", "刷新凭证无效");
         }
-        if (refresh.expiresAt().isBefore(Instant.now()) || !"ENABLED".equals(refresh.user().status())) {
-            throw new BusinessException("AU40103", "刷新凭证已过期");
+
+        Instant now = Instant.now();
+        Timestamp nowTs = Timestamp.from(now);
+
+        if (refresh.revokedAt() != null) {
+            revokeDeviceFamily(refresh.userId(), refresh.deviceId(), nowTs, requestId);
+            throw new BusinessException("AU40103", "刷新凭证已失效，请重新登录");
         }
-        return tokens(loadPrincipal(refresh.user()), refreshToken);
+
+        boolean userDisabled = !"ENABLED".equals(refresh.user().status())
+                || Boolean.TRUE.equals(redis.hasKey(AuthAccessKeys.disabledUserKey(refresh.userId())));
+        if (refresh.expiresAt().isBefore(now) || userDisabled) {
+            jdbc.update("UPDATE sys_refresh_token SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                    nowTs, refresh.id());
+            throw new BusinessException("AU40103", "刷新凭证已过期或账号已停用");
+        }
+
+        // Atomic single-use rotation: mark the presented refresh token revoked before minting the replacement.
+        int updated = jdbc.update(
+                "UPDATE sys_refresh_token SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                nowTs, refresh.id());
+        if (updated != 1) {
+            revokeDeviceFamily(refresh.userId(), refresh.deviceId(), nowTs, requestId);
+            throw new BusinessException("AU40103", "刷新凭证已失效，请重新登录");
+        }
+
+        AuthPrincipal principal = loadPrincipal(refresh.user());
+        String rotatedRefreshToken = AuthCookieSupport.secureRandomToken();
+        jdbc.update("""
+                INSERT INTO sys_refresh_token(id, user_id, token_hash, device_id, audience, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, UUID.randomUUID().toString(), refresh.userId(), AuthCookieSupport.sha256(rotatedRefreshToken),
+                refresh.deviceId(), principal.audience(), Timestamp.from(now.plus(properties.refreshTtl())), nowTs);
+        audit(refresh.userId(), "AUTH", "REFRESH", refresh.deviceId(), requestId, now);
+        return tokens(principal, rotatedRefreshToken);
     }
 
     @Transactional
-    void logout(String refreshToken, long userId, String requestId) {
-        jdbc.update("UPDATE sys_refresh_token SET revoked_at = ? WHERE token_hash = ? AND user_id = ?",
-                Timestamp.from(Instant.now()), sha256(refreshToken), userId);
-        jdbc.update("""
-                INSERT INTO sys_operation_log(id, user_id, module, action, request_id, created_at)
-                VALUES (?, ?, 'AUTH', 'LOGOUT', ?, ?)
-                """, UUID.randomUUID().toString(), userId, requestId, Timestamp.from(Instant.now()));
+    void logout(String refreshToken, String accessToken, long userId, String requestId) {
+        Instant now = Instant.now();
+        if (refreshToken != null && !refreshToken.isBlank()) {
+            jdbc.update("UPDATE sys_refresh_token SET revoked_at = ? WHERE token_hash = ? AND user_id = ? AND revoked_at IS NULL",
+                    Timestamp.from(now), AuthCookieSupport.sha256(refreshToken), userId);
+        }
+        if (accessToken != null && !accessToken.isBlank()) {
+            redis.opsForValue().set(AuthCookieSupport.revokedTokenKey(accessToken), "1", properties.accessTtl());
+        }
+        audit(userId, "AUTH", "LOGOUT", null, requestId, now);
     }
 
     List<MenuItem> menus(long userId) {
@@ -160,7 +201,7 @@ class AuthService {
     }
 
     @Transactional
-    UserSummary setUserStatus(long userId, String status, long operatorId) {
+    UserSummary setUserStatus(long userId, String status, long operatorId, String requestId) {
         if (!"ENABLED".equals(status) && !"DISABLED".equals(status)) {
             throw new BusinessException("AU40021", "用户状态无效");
         }
@@ -168,12 +209,18 @@ class AuthService {
             throw new BusinessException("AU40022", "不能停用当前登录账号");
         }
         int changed = jdbc.update("UPDATE sys_user SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", status, userId);
-        if (changed == 0) throw new BusinessException("AU40421", "用户不存在");
+        if (changed == 0) {
+            throw new BusinessException("AU40421", "用户不存在");
+        }
+        Instant now = Instant.now();
         if ("DISABLED".equals(status)) {
-            jdbc.update("UPDATE sys_refresh_token SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL", userId);
+            jdbc.update("UPDATE sys_refresh_token SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
+                    Timestamp.from(now), userId);
             redis.opsForValue().set(AuthAccessKeys.disabledUserKey(userId), "1");
+            audit(operatorId, "USER", "DISABLE", String.valueOf(userId), requestId, now);
         } else {
             redis.delete(AuthAccessKeys.disabledUserKey(userId));
+            audit(operatorId, "USER", "ENABLE", String.valueOf(userId), requestId, now);
         }
         return jdbc.query("SELECT id, username, user_type, status FROM sys_user WHERE id=?",
                 (rs, rowNum) -> new UserSummary(rs.getLong("id"), rs.getString("username"),
@@ -244,8 +291,27 @@ class AuthService {
                 rs.getString("requestId"), rs.getTimestamp("createdAt").toInstant().toString()), size);
     }
 
+    private void revokeDeviceFamily(long userId, String deviceId, Timestamp nowTs, String requestId) {
+        int revokedFamily = jdbc.update(
+                "UPDATE sys_refresh_token SET revoked_at = ? WHERE user_id = ? AND device_id = ? AND revoked_at IS NULL",
+                nowTs, userId, deviceId);
+        log.warn("refresh_token_reuse_detected user_id={} device_id={} revoked_family={} request_id={}",
+                userId, deviceId, revokedFamily, normalizeRequestId(requestId));
+        audit(userId, "AUTH", "REFRESH_REUSE", deviceId, requestId, nowTs.toInstant());
+    }
+
+    private void audit(Long userId, String module, String action, String targetId, String requestId, Instant now) {
+        jdbc.update("""
+                INSERT INTO sys_operation_log(id, user_id, module, action, target_id, request_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, UUID.randomUUID().toString(), userId, module, action, targetId,
+                normalizeRequestId(requestId), Timestamp.from(now));
+    }
+
     private TokenPair tokens(AuthPrincipal principal, String refreshToken) {
-        return new TokenPair(jwtService.issue(principal, properties.accessTtl()), refreshToken,
+        String accessToken = jwtService.issue(principal, properties.accessTtl());
+        redis.delete(AuthCookieSupport.revokedTokenKey(accessToken));
+        return new TokenPair(accessToken, refreshToken,
                 properties.accessTtl().toSeconds(), principal);
     }
 
@@ -275,13 +341,11 @@ class AuthService {
         return deviceId == null || deviceId.isBlank() ? "web-unknown" : deviceId.substring(0, Math.min(64, deviceId.length()));
     }
 
-    private static String sha256(String value) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception exception) {
-            throw new IllegalStateException(exception);
+    private static String normalizeRequestId(String requestId) {
+        if (requestId == null || requestId.isBlank() || "null".equals(requestId)) {
+            return UUID.randomUUID().toString();
         }
+        return requestId.substring(0, Math.min(64, requestId.length()));
     }
 
     record TokenPair(String accessToken, String refreshToken, long expiresIn, AuthPrincipal principal) {
@@ -305,6 +369,7 @@ class AuthService {
                            Long merchantId, Long shopId) {
     }
 
-    private record RefreshRow(long userId, String audience, Instant expiresAt, UserRow user) {
+    private record RefreshRow(String id, long userId, String deviceId, String audience,
+                              Instant expiresAt, Instant revokedAt, UserRow user) {
     }
 }

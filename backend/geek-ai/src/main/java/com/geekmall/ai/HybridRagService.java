@@ -36,11 +36,14 @@ public class HybridRagService {
     private final EmbeddingClient embeddings;
     private final String index;
     private final double minimumSimilarity;
+    private final boolean fieldGroundingEnabled;
+    private final double minFallbackCoverage;
+    private final double minLexicalScore;
     private final TransactionTemplate tx;
 
     HybridRagService(JdbcTemplate jdbc, ObjectMapper mapper, EmbeddingClient embeddings,
                      String esBase, String index) {
-        this(jdbc, mapper, embeddings, esBase, index, 0);
+        this(jdbc, mapper, embeddings, esBase, index, 0, true, 0.0, 0.0);
     }
 
     @Autowired
@@ -48,13 +51,26 @@ public class HybridRagService {
                      @Value("${geek.elasticsearch-url}") String esBase,
                      @Value("${geek.knowledge.index:geek-knowledge-v2}") String index,
                      @Value("${geek.knowledge.minimum-similarity:0.62}") double minimumSimilarity,
-                     @Value("${geek.knowledge.require-semantic-gate:false}") boolean requireSemanticGate) {
-        this(jdbc, mapper, embeddings, esBase, index, embeddings.enabled() || requireSemanticGate ? minimumSimilarity : 0);
+                     @Value("${geek.knowledge.require-semantic-gate:false}") boolean requireSemanticGate,
+                     @Value("${geek.knowledge.field-grounding-enabled:true}") boolean fieldGroundingEnabled,
+                     @Value("${geek.knowledge.min-fallback-coverage:0.30}") double minFallbackCoverage,
+                     @Value("${geek.knowledge.min-lexical-score:0.0}") double minLexicalScore) {
+        this(jdbc, mapper, embeddings, esBase, index,
+                embeddings.enabled() || requireSemanticGate ? minimumSimilarity : 0,
+                fieldGroundingEnabled, minFallbackCoverage, minLexicalScore);
         if (requireSemanticGate && minimumSimilarity <= 0) throw new IllegalArgumentException("required semantic gate must have a positive threshold");
     }
 
     HybridRagService(JdbcTemplate jdbc, ObjectMapper mapper, EmbeddingClient embeddings,
                      String esBase, String index, double minimumSimilarity) {
+        this(jdbc, mapper, embeddings, esBase, index, minimumSimilarity, true,
+                Double.parseDouble(System.getProperty("rag.min.fallback.coverage", "0.30")),
+                Double.parseDouble(System.getProperty("rag.min.lexical.score", "0.0")));
+    }
+
+    HybridRagService(JdbcTemplate jdbc, ObjectMapper mapper, EmbeddingClient embeddings,
+                     String esBase, String index, double minimumSimilarity,
+                     boolean fieldGroundingEnabled, double minFallbackCoverage, double minLexicalScore) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.es = InternalRestClient.create(esBase);
@@ -64,6 +80,9 @@ public class HybridRagService {
             throw new IllegalArgumentException("minimum similarity must be between 0 and 1");
         }
         this.minimumSimilarity = minimumSimilarity;
+        this.fieldGroundingEnabled = fieldGroundingEnabled;
+        this.minFallbackCoverage = minFallbackCoverage;
+        this.minLexicalScore = minLexicalScore;
         this.tx = new TransactionTemplate(new DataSourceTransactionManager(java.util.Objects.requireNonNull(jdbc.getDataSource())));
     }
 
@@ -72,36 +91,63 @@ public class HybridRagService {
     }
 
     List<Citation> retrieve(String query, int topK, String scope) {
-        return retrieve(query, topK, scope, false);
+        return retrieveWithAssessment(query, topK, scope, false).citations();
     }
 
     List<Citation> retrieveForEvaluation(String query, int topK, String scope) {
-        return retrieve(query, topK, scope, true);
+        return retrieveWithAssessment(query, topK, scope, true).citations();
     }
 
-    private List<Citation> retrieve(String query, int topK, String scope, boolean requireBackends) {
-        if (query == null || query.isBlank() || topK < 1 || !(PRODUCT.equals(scope) || RULE.equals(scope))) return List.of();
+    RetrievalAssessment retrieveWithAssessment(String query, int topK, String scope) {
+        return retrieveWithAssessment(query, topK, scope, false);
+    }
+
+    RetrievalAssessment retrieveForEvaluationWithAssessment(String query, int topK, String scope) {
+        return retrieveWithAssessment(query, topK, scope, true);
+    }
+
+    private RetrievalAssessment retrieveWithAssessment(String query, int topK, String scope, boolean requireBackends) {
+        if (query == null || query.isBlank() || topK < 1 || !(PRODUCT.equals(scope) || RULE.equals(scope))) {
+            return new RetrievalAssessment(List.of(), null, List.of(), false);
+        }
         if (minimumSimilarity > 0 && !embeddings.enabled()) {
             if (requireBackends) throw new BusinessException("AI50315", "语义证据门禁未配置真实 embedding 后端");
-            return List.of();
+            return new RetrievalAssessment(List.of(), FieldEvidenceGrounder.describeRequestedField(query, scope),
+                    List.of("SEMANTIC_BACKEND_UNCONFIGURED"), false);
+        }
+        if (fieldGroundingEnabled && PRODUCT.equals(scope) && FieldEvidenceGrounder.isLivePricingQuery(query)) {
+            return new RetrievalAssessment(List.of(), "实时商品售价", List.of("PRICE_REQUIRES_LIVE_API"), false);
         }
         int k = Math.min(20, topK);
         int candidates = k * 4;
         var filters = new ArrayList<Map<String, Object>>();
         filters.add(Map.of("term", Map.of("kbCode", scope)));
         filters.add(Map.of("term", Map.of("scopeType", "PUBLIC")));
-        var lexical = recall(Map.of("size", candidates, "_source", false,
+        var lexicalHits = recallHits(Map.of("size", candidates, "_source", false,
                 "query", Map.of("bool", Map.of("filter", filters, "must", Map.of("multi_match",
                         Map.of("query", query, "fields", List.of("title^2", "content")))))), requireBackends);
+        Map<Long, Double> lexicalScores = new HashMap<>();
+        List<Long> lexical = new ArrayList<>();
+        for (Hit h : lexicalHits) {
+            lexical.add(h.id());
+            lexicalScores.put(h.id(), h.score());
+        }
         List<Long> semantic = List.of();
+        Map<Long, Double> semanticScores = new HashMap<>();
         if (embeddings.enabled()) {
             try {
                 var vectorFilters = new ArrayList<>(filters);
                 vectorFilters.add(Map.of("term", Map.of("embeddingModel", embeddings.model())));
-                semantic = recall(Map.of("size", candidates, "_source", false, "knn",
+                var semHits = recallHits(Map.of("size", candidates, "_source", false, "knn",
                         Map.of("field", "embedding", "query_vector", embeddings.query(query), "k", candidates,
                                 "num_candidates", candidates * 4, "filter", vectorFilters,
                                 "similarity", minimumSimilarity > 0 ? minimumSimilarity : 0.45)), requireBackends);
+                List<Long> semIds = new ArrayList<>();
+                for (Hit h : semHits) {
+                    semIds.add(h.id());
+                    semanticScores.put(h.id(), h.score());
+                }
+                semantic = semIds;
             } catch (RuntimeException e) {
                 if (requireBackends) throw new BusinessException("AI50315", "语义检索不可用，无法完成评测");
                 log.warn("Semantic recall unavailable ({})", e.getClass().getSimpleName());
@@ -112,7 +158,10 @@ public class HybridRagService {
             var admitted = new HashSet<>(semantic);
             ranking.keySet().removeIf(id -> !admitted.contains(id));
         }
-        if (ranking.isEmpty()) return List.of();
+        if (ranking.isEmpty()) {
+            return new RetrievalAssessment(List.of(), FieldEvidenceGrounder.describeRequestedField(query, scope),
+                    List.of("NO_CANDIDATE"), false);
+        }
         String placeholders = ranking.keySet().stream().map(id -> "?").collect(Collectors.joining(","));
         List<Object> parameters = new ArrayList<>(ranking.keySet());
         parameters.add(scope);
@@ -125,15 +174,91 @@ public class HybridRagService {
                     AND kb.status='ENABLED' AND d.parse_status='READY' AND d.activation_status='ACTIVE'
                 """.formatted(placeholders), rs -> {
             long id = rs.getLong("id");
+            Map<String, Object> debug = new LinkedHashMap<>();
+            debug.put("scope", scope);
+            if (lexicalScores.containsKey(id)) debug.put("esScore", lexicalScores.get(id));
+            if (semanticScores.containsKey(id)) debug.put("semanticScore", semanticScores.get(id));
             current.put(id, new Citation(rs.getLong("document_id"), id, rs.getString("title"), rs.getString("source_type"),
                     rs.getString("source_id"), section(rs.getString("metadata_json")), rs.getString("version_no"),
-                    rs.getString("content"), ranking.get(id), Map.of("scope", scope)));
+                    rs.getString("content"), ranking.get(id), debug));
         }, parameters.toArray());
+
+        boolean hadCandidates = !current.isEmpty();
+        List<String> rejectedReasons = new ArrayList<>();
+        String firstMissingField = null;
         var seenSources = new HashSet<String>();
-        return ranking.keySet().stream().filter(current::containsKey).map(current::get)
-                .filter(citation -> citation.sourceId() != null && seenSources.add(citation.sourceId()))
-                .limit(k).toList();
+        var admittedCitations = new ArrayList<Citation>();
+
+        // Group candidate chunks by sourceId (in ranking order) so multi-field queries spanning two chunks
+        // of the same active document can be grounded together, while single-field queries pick the exact supporting chunk.
+        Map<String, List<Citation>> bySource = new LinkedHashMap<>();
+        for (Long id : ranking.keySet()) {
+            Citation citation = current.get(id);
+            if (citation == null || citation.sourceId() == null) continue;
+            if (!embeddings.enabled() && minLexicalScore > 0) {
+                double esScore = lexicalScores.getOrDefault(id, 0.0);
+                if (esScore < minLexicalScore) {
+                    rejectedReasons.add(citation.sourceId() + ":LOW_LEXICAL_SCORE");
+                    continue;
+                }
+            }
+            bySource.computeIfAbsent(citation.sourceId(), key -> new ArrayList<>()).add(citation);
+        }
+
+        for (var entry : bySource.entrySet()) {
+            List<Citation> group = entry.getValue();
+            Citation chosen = null;
+            if (!fieldGroundingEnabled) {
+                chosen = group.getFirst();
+            } else {
+                for (Citation c : group) {
+                    FieldEvidenceGrounder.Assessment a = FieldEvidenceGrounder.assess(query, scope, c, minFallbackCoverage);
+                    if (a.supported()) {
+                        chosen = c;
+                        break;
+                    }
+                }
+                if (chosen == null && group.size() > 1) {
+                    String combinedTitle = group.getFirst().documentTitle();
+                    String combinedSnippet = group.stream().map(Citation::snippet).distinct().collect(Collectors.joining("\n"));
+                    FieldEvidenceGrounder.Assessment merged = FieldEvidenceGrounder.assessText(
+                            query, scope, combinedTitle + "\n" + combinedSnippet, minFallbackCoverage);
+                    if (merged.supported()) {
+                        Citation primary = group.getFirst();
+                        chosen = new Citation(primary.documentId(), primary.chunkId(), primary.documentTitle(),
+                                primary.sourceType(), primary.sourceId(), primary.section(), primary.versionNo(),
+                                combinedSnippet, primary.score(), primary.debug());
+                    } else {
+                        rejectedReasons.add(entry.getKey() + ":" + merged.reason());
+                        if (firstMissingField == null) firstMissingField = merged.missingField();
+                    }
+                } else if (chosen == null) {
+                    FieldEvidenceGrounder.Assessment single = FieldEvidenceGrounder.assess(
+                            query, scope, group.getFirst(), minFallbackCoverage);
+                    rejectedReasons.add(entry.getKey() + ":" + single.reason());
+                    if (firstMissingField == null) firstMissingField = single.missingField();
+                }
+            }
+            if (chosen != null && seenSources.add(chosen.sourceId())) {
+                admittedCitations.add(chosen);
+                if (admittedCitations.size() >= k) break;
+            }
+        }
+        if (admittedCitations.isEmpty() && firstMissingField == null) {
+            firstMissingField = FieldEvidenceGrounder.describeRequestedField(query, scope);
+        }
+        return new RetrievalAssessment(admittedCitations,
+                admittedCitations.isEmpty() ? firstMissingField : null,
+                rejectedReasons, hadCandidates);
     }
+
+    double minFallbackCoverage() { return minFallbackCoverage; }
+    double minLexicalScore() { return minLexicalScore; }
+    boolean fieldGroundingEnabled() { return fieldGroundingEnabled; }
+
+    record RetrievalAssessment(List<Citation> citations, String missingField,
+                               List<String> rejectedReasons, boolean hasCandidateMention) {}
+    private record Hit(long id, double score) {}
 
     String embeddingModel() {
         return embeddings.enabled() ? embeddings.model() : "LEXICAL";
@@ -163,17 +288,17 @@ public class HybridRagService {
                 """, Boolean.class, profile(((Number) states.getFirst().get("generation")).longValue())));
     }
 
-    private List<Long> recall(Map<String, Object> request, boolean requireBackend) {
+    private List<Hit> recallHits(Map<String, Object> request, boolean requireBackend) {
         try {
             JsonNode result = es.post().uri("/{index}/_search", index).body(request).retrieve().body(JsonNode.class);
             if (result == null || !result.path("hits").path("hits").isArray()) {
                 throw new IllegalStateException("invalid Elasticsearch response");
             }
-            var ids = new ArrayList<Long>();
+            var hits = new ArrayList<Hit>();
             for (JsonNode hit : result.path("hits").path("hits")) {
-                ids.add(Long.parseLong(hit.path("_id").asText()));
+                hits.add(new Hit(Long.parseLong(hit.path("_id").asText()), hit.path("_score").asDouble(0.0)));
             }
-            return ids;
+            return hits;
         } catch (RuntimeException e) {
             if (requireBackend) throw new BusinessException("AI50315", "Elasticsearch 不可用，无法完成评测");
             log.warn("Elasticsearch recall unavailable ({})", e.getClass().getSimpleName());
@@ -486,7 +611,7 @@ public class HybridRagService {
         StringBuilder text = new StringBuilder();
         for (Citation c : citations) {
             text.append(c.documentTitle()).append(" / ").append(c.section()).append(" v")
-                    .append(c.versionNo()).append('\n').append(c.snippet()).append("\n\n");
+                    .append(c.versionNo()).append('\n').append(FieldEvidenceGrounder.redactDocPrices(c.snippet())).append("\n\n");
         }
         return text.toString();
     }

@@ -11,27 +11,15 @@ ARG DIST_SUBPATH=
 ARG VITE_API_BASE_URL=
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
 
-COPY package.json tsconfig.base.json ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY apps/admin-web/package.json ./apps/admin-web/package.json
+COPY apps/mall-web/package.json ./apps/mall-web/package.json
+COPY apps/mobile-uniapp/package.json ./apps/mobile-uniapp/package.json
+COPY apps/ops-screen/package.json ./apps/ops-screen/package.json
 COPY packages ./packages
-# Only the target app — avoids vite version clashes from other apps (e.g. uni-app pins 5.2.8).
+# Only the target app source — filtered frozen-lockfile install avoids unrelated app deps while matching CI lockfile.
 COPY apps/${APP} ./apps/${APP}
-RUN printf '%s\n' \
-  'packages:' \
-  "  - 'apps/${APP}'" \
-  "  - 'packages/*'" \
-  'onlyBuiltDependencies:' \
-  "  - '@parcel/watcher'" \
-  '  - esbuild' \
-  '  - vue-demi' \
-  '  - core-js' \
-  'allowBuilds:' \
-  "  '@parcel/watcher': true" \
-  '  esbuild: true' \
-  '  vue-demi: true' \
-  '  core-js: true' \
-  > pnpm-workspace.yaml
-# Drop root vite override noise for single-app image builds if present; install from lock-free resolve.
-RUN pnpm install --frozen-lockfile=false
+RUN pnpm install --frozen-lockfile --filter "{.}" --filter "@geek-mall/${APP}..."
 RUN pnpm --filter "@geek-mall/${APP}" build && cp -r apps/${APP}/dist${DIST_SUBPATH} /dist
 
 FROM nginx:1.27-alpine

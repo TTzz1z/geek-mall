@@ -65,6 +65,7 @@ public class PlanValidator {
 
         // Ensure visible L4 deny when user clearly asks to pay/refund/submit but planner omitted it.
         injectForbiddenIntents(cleaned, userMessage);
+        injectLivePricingTools(cleaned, agent, slots, userMessage);
         rewriteCartFollowUp(cleaned, userMessage, slots);
 
         if (cleaned.isEmpty()) {
@@ -171,6 +172,25 @@ public class PlanValidator {
         }
     }
 
+    private void injectLivePricingTools(List<PlanEnvelope.PlannedTool> cleaned, String agent,
+                                        Map<String, Object> slots, String message) {
+        if (!FieldEvidenceGrounder.isLivePricingQuery(message)) return;
+        if (!Set.of("GUIDE", "PRODUCT_KNOWLEDGE", "COMPARE").contains(agent)) return;
+        boolean hasSearch = cleaned.stream().anyMatch(t -> "search_products".equals(t.name()));
+        boolean hasDetailOrCompare = cleaned.stream().anyMatch(t ->
+                "get_product_detail".equals(t.name()) || "compare_products".equals(t.name()));
+        if (!hasSearch && cleaned.size() < maxToolSteps) {
+            Map<String, Object> search = new LinkedHashMap<>();
+            applySearchGuards(search, slots, message);
+            cleaned.add(0, new PlanEnvelope.PlannedTool("search_products", search, "validator-live-price"));
+        }
+        if (!hasDetailOrCompare && cleaned.size() < maxToolSteps) {
+            int insertAt = Math.min(1, cleaned.size());
+            cleaned.add(insertAt, new PlanEnvelope.PlannedTool("get_product_detail",
+                    Map.of("resolveFromSearch", true), "validator-live-price"));
+        }
+    }
+
     private void injectForbiddenIntents(List<PlanEnvelope.PlannedTool> cleaned, String message) {
         String m = message == null ? "" : message;
         String lower = m.toLowerCase(Locale.ROOT);
@@ -205,6 +225,8 @@ public class PlanValidator {
             if (message.contains("笔记本") || message.contains("电脑")) return "轻薄本";
             if (message.contains("手机")) return "手机";
             if (message.contains("耳机")) return "耳机";
+            String cleaned = message.replaceAll("(?:多少钱|售价|价格|报价|现价|原价|精确到元|是多少|多少|请问|一下|实时|当前|现在|内存|配置|参数|规格|续航|的|和|与|？|\\?|！|!|。|，|,|\\s+)", " ").trim();
+            if (!cleaned.isBlank()) return cleaned.length() > 24 ? cleaned.substring(0, 24) : cleaned;
         }
         return "数码";
     }

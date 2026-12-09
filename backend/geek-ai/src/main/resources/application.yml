@@ -32,6 +32,8 @@ geek:
     embedding-key: ${EMBEDDING_API_KEY:}
     minimum-similarity: ${KNOWLEDGE_MINIMUM_SIMILARITY:0.62}
     require-semantic-gate: ${KNOWLEDGE_REQUIRE_SEMANTIC_GATE:false}
+    field-grounding-enabled: ${KNOWLEDGE_FIELD_GROUNDING:true}
+    min-fallback-coverage: ${KNOWLEDGE_MIN_FALLBACK_COVERAGE:0.30}
     index: ${KNOWLEDGE_INDEX:geek-knowledge-v2}
   llm:
     enabled: ${LLM_ENABLED:true}
@@ -44,6 +46,9 @@ geek:
     body-idle-timeout-ms: ${LLM_BODY_IDLE_TIMEOUT_MS:15000}
     total-timeout-ms: ${LLM_TOTAL_TIMEOUT_MS:60000}
     max-output-tokens: ${LLM_MAX_OUTPUT_TOKENS:2048}
+    max-prompt-tokens-per-turn: ${LLM_MAX_PROMPT_TOKENS_PER_TURN:12000}
+    max-tokens-per-conversation: ${LLM_MAX_TOKENS_PER_CONVERSATION:100000}
+    max-cost-per-conversation: ${LLM_MAX_COST_PER_CONVERSATION:1.00}
     planner-enabled: ${LLM_PLANNER_ENABLED:true}
     planner-timeout-ms: ${LLM_PLANNER_TIMEOUT_MS:12000}
     planner-max-tool-steps: ${LLM_PLANNER_MAX_TOOL_STEPS:5}

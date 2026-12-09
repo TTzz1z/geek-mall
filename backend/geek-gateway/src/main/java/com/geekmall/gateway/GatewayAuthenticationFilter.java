@@ -11,17 +11,32 @@ import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Set;
 
 @Component
 class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
+    static final String ACCESS_COOKIE = "geek_access_token";
+    static final String CSRF_COOKIE = "geek_csrf";
+    static final String CSRF_HEADER = "X-CSRF-Token";
+    static final String REVOKED_TOKEN_PREFIX = "auth:token:revoked:";
+
+    private static final Set<HttpMethod> MUTATING_METHODS = Set.of(
+            HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE
+    );
+
     private final JwtService jwtService;
     private final ObjectMapper objectMapper;
     private final ReactiveStringRedisTemplate redis;
@@ -35,27 +50,70 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         String path = exchange.getRequest().getPath().value();
+        if (isInternalPath(path)) {
+            return writeError(exchange, HttpStatus.FORBIDDEN, "AU40304", "禁止通过网关访问内部服务接口");
+        }
         if (isPublic(path)) {
             return chain.filter(exchange);
         }
+
         String authorization = exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
-        if (authorization == null || !authorization.startsWith("Bearer ")) {
-            return unauthorized(exchange, "缺少访问凭证");
+        final String token;
+        final boolean cookieAuth;
+        if (authorization != null && authorization.startsWith("Bearer ")) {
+            token = authorization.substring(7).trim();
+            cookieAuth = false;
+        } else {
+            String cookieToken = cookieValue(exchange, ACCESS_COOKIE);
+            if (cookieToken == null) {
+                return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "缺少访问凭证");
+            }
+            token = cookieToken;
+            cookieAuth = true;
         }
+
+        if (token.isBlank()) {
+            return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "缺少访问凭证");
+        }
+
         final AuthPrincipal principal;
         try {
-            principal = jwtService.parse(authorization.substring(7));
+            principal = jwtService.parse(token);
         } catch (JwtException | IllegalArgumentException exception) {
-            return unauthorized(exchange, "访问凭证无效或已过期");
+            return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "访问凭证无效或已过期");
         }
+
+        if (cookieAuth && isMutatingMethod(exchange.getRequest().getMethod()) && !validCsrf(exchange)) {
+            return writeError(exchange, HttpStatus.FORBIDDEN, "AU40302", "CSRF 校验失败，请刷新页面重试");
+        }
+
         return redis.hasKey(AuthAccessKeys.disabledUserKey(principal.userId()))
                 .defaultIfEmpty(false)
                 .flatMap(disabled -> {
                     if (Boolean.TRUE.equals(disabled)) {
-                        return unauthorized(exchange, "账号已停用，访问凭证已失效");
+                        return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "账号已停用，访问凭证已失效");
                     }
-                    return chain.filter(exchange);
+                    return redis.hasKey(revokedTokenKey(token))
+                            .defaultIfEmpty(false)
+                            .flatMap(revoked -> {
+                                if (Boolean.TRUE.equals(revoked)) {
+                                    return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "会话已退出，请重新登录");
+                                }
+                                if (cookieAuth) {
+                                    ServerWebExchange bridged = exchange.mutate()
+                                            .request(builder -> builder.header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                                            .build();
+                                    return chain.filter(bridged);
+                                }
+                                return chain.filter(exchange);
+                            });
                 });
+    }
+
+    private boolean isInternalPath(String path) {
+        return path.startsWith("/internal/")
+                || path.startsWith("/api/v1/internal/")
+                || path.contains("/internal/");
     }
 
     private boolean isPublic(String path) {
@@ -73,13 +131,50 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
                 || path.startsWith("/swagger-ui");
     }
 
-    private Mono<Void> unauthorized(ServerWebExchange exchange, String message) {
-        exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+    private static boolean isMutatingMethod(HttpMethod method) {
+        return method != null && MUTATING_METHODS.contains(method);
+    }
+
+    private static String cookieValue(ServerWebExchange exchange, String name) {
+        HttpCookie cookie = exchange.getRequest().getCookies().getFirst(name);
+        if (cookie == null || cookie.getValue() == null || cookie.getValue().isBlank()) {
+            return null;
+        }
+        return cookie.getValue().trim();
+    }
+
+    private static boolean validCsrf(ServerWebExchange exchange) {
+        String cookieVal = cookieValue(exchange, CSRF_COOKIE);
+        String headerVal = exchange.getRequest().getHeaders().getFirst(CSRF_HEADER);
+        if (cookieVal == null || headerVal == null) {
+            return false;
+        }
+        String trimmedHeader = headerVal.trim();
+        if (cookieVal.length() < 16 || trimmedHeader.length() < 16) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                cookieVal.getBytes(StandardCharsets.UTF_8),
+                trimmedHeader.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String revokedTokenKey(String accessToken) {
+        try {
+            String digest = HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(accessToken.getBytes(StandardCharsets.UTF_8)));
+            return REVOKED_TOKEN_PREFIX + digest;
+        } catch (Exception exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    private Mono<Void> writeError(ServerWebExchange exchange, HttpStatus status, String code, String message) {
+        exchange.getResponse().setStatusCode(status);
         exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
         try {
             String requestId = exchange.getResponse().getHeaders().getFirst("X-Request-Id");
             byte[] body = objectMapper.writeValueAsBytes(
-                    new ApiResponse<Void>("AU40101", message, null, requestId, Instant.now()));
+                    new ApiResponse<Void>(code, message, null, requestId, Instant.now()));
             DataBuffer buffer = exchange.getResponse().bufferFactory().wrap(body);
             return exchange.getResponse().writeWith(Mono.just(buffer));
         } catch (Exception exception) {

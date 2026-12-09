@@ -40,6 +40,9 @@ public class ModelGateway {
     private final String llmApiKey;
     private final String llmModel;
     private final int llmTimeoutMs;
+    private final int maxPromptTokensPerTurn;
+    private final int maxTokensPerConversation;
+    private final double maxCostPerConversation;
     @Value("${geek.llm.header-timeout-ms:15000}") private int headerTimeoutMs=15000;
     @Value("${geek.llm.first-byte-timeout-ms:15000}") private int firstByteTimeoutMs=15000;
     @Value("${geek.llm.body-idle-timeout-ms:15000}") private int bodyIdleTimeoutMs=15000;
@@ -57,6 +60,24 @@ public class ModelGateway {
                         @Value("${geek.llm.api-key:}") String llmApiKey,
                         @Value("${geek.llm.model:deepseek-v4-flash}") String llmModel,
                         @Value("${geek.llm.timeout-ms:60000}") int llmTimeoutMs) {
+        this(jdbc, mapper, primary, fallback, failPrimary, llmEnabled, llmBaseUrl, llmApiKey, llmModel, llmTimeoutMs,
+                12000, 100000, 1.00);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ModelGateway(JdbcTemplate jdbc,
+                        ObjectMapper mapper,
+                        @Value("${geek.model.primary}") String primary,
+                        @Value("${geek.model.fallback}") String fallback,
+                        @Value("${geek.model.fail-primary:false}") boolean failPrimary,
+                        @Value("${geek.llm.enabled:true}") boolean llmEnabled,
+                        @Value("${geek.llm.base-url:https://api.deepseek.com}") String llmBaseUrl,
+                        @Value("${geek.llm.api-key:}") String llmApiKey,
+                        @Value("${geek.llm.model:deepseek-v4-flash}") String llmModel,
+                        @Value("${geek.llm.timeout-ms:60000}") int llmTimeoutMs,
+                        @Value("${geek.llm.max-prompt-tokens-per-turn:12000}") int maxPromptTokensPerTurn,
+                        @Value("${geek.llm.max-tokens-per-conversation:100000}") int maxTokensPerConversation,
+                        @Value("${geek.llm.max-cost-per-conversation:1.00}") double maxCostPerConversation) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
@@ -68,6 +89,9 @@ public class ModelGateway {
         this.llmApiKey = llmApiKey == null ? "" : llmApiKey.trim();
         this.llmModel = llmModel;
         this.llmTimeoutMs = llmTimeoutMs;
+        this.maxPromptTokensPerTurn = maxPromptTokensPerTurn;
+        this.maxTokensPerConversation = maxTokensPerConversation;
+        this.maxCostPerConversation = maxCostPerConversation;
     }
 
     public CompletionResult complete(String scene, String systemPrompt, String userPrompt, Long conversationId) {
@@ -95,6 +119,10 @@ public class ModelGateway {
     CompletionResult streamAnswer(String systemPrompt, String userPrompt, Long conversationId,
                                   AnswerStreamGuard output, TurnCancellation cancellation) {
         if (!remoteConfigured() || failPrimary) return completeAnswer(systemPrompt, userPrompt, conversationId);
+        String budgetViolation = checkBudgetViolation(conversationId, systemPrompt, userPrompt);
+        if (budgetViolation != null) {
+            return budgetDegraded("ANSWER", conversationId, systemPrompt, userPrompt, budgetViolation);
+        }
         long started = System.currentTimeMillis();
         long startedNanos=System.nanoTime();
         String requestId = UUID.randomUUID().toString();
@@ -185,6 +213,10 @@ public class ModelGateway {
             if (!remoteConfigured()) {
                 text = localComplete();
             } else {
+                String budgetViolation = checkBudgetViolation(conversationId, systemPrompt, userPrompt);
+                if (budgetViolation != null) {
+                    return budgetDegraded(scene, conversationId, systemPrompt, userPrompt, budgetViolation);
+                }
                 remote = openAiCompatibleChat(systemPrompt, userPrompt, temperature, llmTimeoutMs, false);
                 text = remote.text();
             }
@@ -219,6 +251,11 @@ public class ModelGateway {
         }
         if (failPrimary) {
             throw new IllegalStateException("primary model unavailable");
+        }
+        String budgetViolation = checkBudgetViolation(conversationId, systemPrompt, userPrompt);
+        if (budgetViolation != null) {
+            budgetDegraded(scene, conversationId, systemPrompt, userPrompt, budgetViolation);
+            throw new IllegalStateException("LLM budget exceeded: " + budgetViolation);
         }
         long start = System.currentTimeMillis();
         String requestId = UUID.randomUUID().toString();
@@ -302,9 +339,54 @@ public class ModelGateway {
         return URI.create(llmBaseUrl + (llmBaseUrl.endsWith("/v1") ? "" : "/v1") + "/chat/completions");
     }
 
+    private String checkBudgetViolation(Long conversationId, String systemPrompt, String userPrompt) {
+        int promptEst = estimateTokens((systemPrompt == null ? "" : systemPrompt) + (userPrompt == null ? "" : userPrompt));
+        if (maxPromptTokensPerTurn > 0 && promptEst > maxPromptTokensPerTurn) {
+            return "TURN_PROMPT_TOKEN_LIMIT";
+        }
+        if (conversationId == null || (maxTokensPerConversation <= 0 && maxCostPerConversation <= 0)) {
+            return null;
+        }
+        try {
+            var rows = jdbc.queryForList("""
+                    SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS totalTokens,
+                           COALESCE(SUM(cost), 0) AS totalCost
+                    FROM ai_model_call_log
+                    WHERE conversation_id=? AND status='SUCCESS'
+                    """, conversationId);
+            if (rows == null || rows.isEmpty()) return null;
+            var agg = rows.getFirst();
+            long totalTokens = agg.get("totalTokens") instanceof Number n ? n.longValue() : 0L;
+            double totalCost = agg.get("totalCost") instanceof Number n ? n.doubleValue() : 0.0;
+            if (maxTokensPerConversation > 0 && totalTokens >= maxTokensPerConversation) {
+                return "CONVERSATION_TOKEN_LIMIT";
+            }
+            if (maxCostPerConversation > 0 && totalCost >= maxCostPerConversation) {
+                return "CONVERSATION_COST_LIMIT";
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    private CompletionResult budgetDegraded(String scene, Long conversationId, String systemPrompt, String userPrompt,
+                                            String reason) {
+        int promptTokens = estimateTokens((systemPrompt == null ? "" : systemPrompt) + (userPrompt == null ? "" : userPrompt));
+        if (telemetry != null) telemetry.count("budget.exceeded");
+        logWithCost(UUID.randomUUID().toString(), conversationId, primary, 0, promptTokens, 0, 0.0,
+                true, "BUDGET_EXCEEDED", "scene=" + scene + ";reason=" + reason);
+        return new CompletionResult(fallback, localComplete(), promptTokens, 0, true, true);
+    }
+
     private void log(String requestId, Long conversationId, String model, int latency,
                      int promptTokens, int completionTokens, boolean usageEstimated, String status, String detail) {
         double cost = (promptTokens + completionTokens) * 0.000002;
+        logWithCost(requestId, conversationId, model, latency, promptTokens, completionTokens, cost, usageEstimated, status, detail);
+    }
+
+    private void logWithCost(String requestId, Long conversationId, String model, int latency,
+                             int promptTokens, int completionTokens, double cost,
+                             boolean usageEstimated, String status, String detail) {
         jdbc.update("""
                 INSERT INTO ai_model_call_log(id,request_id,conversation_id,model_name,latency_ms,prompt_tokens,completion_tokens,cost,usage_estimated,status,detail,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)

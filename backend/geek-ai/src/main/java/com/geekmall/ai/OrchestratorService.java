@@ -342,24 +342,51 @@ public class OrchestratorService {
                 json(contextRoot), agent, convId);
 
         // RAG only for knowledge/policy turns — GUIDE search results must not be mixed with unrelated PRODUCT_SPU citations.
-        boolean wantRag = citations.isEmpty() && (agent.equals("PRODUCT_KNOWLEDGE") || agent.equals("AFTERSALE")
+        boolean ranKnowledgeTool = toolResults.stream()
+                .anyMatch(t -> "get_product_knowledge".equals(t.get("toolName")));
+        String missingField = extractMissingField(toolResults);
+        boolean wantRag = !ranKnowledgeTool && citations.isEmpty()
+                && (agent.equals("PRODUCT_KNOWLEDGE") || agent.equals("AFTERSALE")
                 || containsAny(message, "参数", "保修", "规格", "说明书"));
         boolean noEvidence = false;
         if (wantRag) {
             String scope = "AFTERSALE".equals(agent) ? "RULE" : "PRODUCT";
-            List<HybridRagService.Citation> retrieved = telemetry.stage("rag", () -> rag.retrieve(message, 3, scope));
+            HybridRagService.RetrievalAssessment assessment = telemetry.stage("rag",
+                    () -> rag.retrieveWithAssessment(message, 3, scope));
+            List<HybridRagService.Citation> retrieved = assessment.citations();
             if (retrieved.isEmpty()) {
                 noEvidence = true;
-                sink.emit(List.of(event("citation", Map.of("status", "NO_EVIDENCE", "message", "未检索到足够证据"))));
+                if (missingField == null) missingField = assessment.missingField();
+                Map<String, Object> noEv = new LinkedHashMap<>();
+                noEv.put("status", "NO_EVIDENCE");
+                noEv.put("message", "未检索到足够证据");
+                if (missingField != null) noEv.put("missingField", missingField);
+                sink.emit(List.of(event("citation", noEv)));
             } else {
                 for (var c : retrieved) {
                     citations.add(c.asMap());
                     sink.emit(List.of(event("citation", c.asMap())));
                 }
             }
+        } else if (ranKnowledgeTool && citations.isEmpty()) {
+            boolean hasLivePrice = FieldEvidenceGrounder.isLivePricingQuery(message) && hasLiveProductPrices(toolResults);
+            boolean onlyPurePrice = FieldEvidenceGrounder.isLivePricingQuery(message)
+                    && FieldEvidenceGrounder.extractRequirements(message).isEmpty();
+            if (!(hasLivePrice && onlyPurePrice)) {
+                noEvidence = true;
+                if (missingField == null) {
+                    missingField = FieldEvidenceGrounder.describeRequestedField(
+                            message, "AFTERSALE".equals(agent) ? "RULE" : "PRODUCT");
+                }
+                Map<String, Object> noEv = new LinkedHashMap<>();
+                noEv.put("status", "NO_EVIDENCE");
+                noEv.put("message", "未检索到足够证据");
+                if (missingField != null) noEv.put("missingField", missingField);
+                sink.emit(List.of(event("citation", noEv)));
+            }
         }
 
-        String draft = composeAnswer(agent, message, toolResults, citations, confirmations, noEvidence);
+        String draft = composeAnswer(agent, message, toolResults, citations, confirmations, noEvidence, missingField);
         String answerSystem = """
                 你是极客商城受控助手。根据「工具结果摘要草稿」生成最终回复。
                 硬性规则：
@@ -575,10 +602,18 @@ public class OrchestratorService {
                             || lower.contains("add to cart") || lower.contains("add_cart")) {
                         list.add(new PlanEnvelope.PlannedTool("get_product_detail", Map.of("resolveFromSearch", true)));
                         list.add(new PlanEnvelope.PlannedTool("add_cart_item", Map.of("resolveFromDetail", true, "quantity", 1)));
+                    } else if (FieldEvidenceGrounder.isLivePricingQuery(m)) {
+                        list.add(new PlanEnvelope.PlannedTool("get_product_detail", Map.of("resolveFromSearch", true)));
                     }
                 }
             }
-            case "PRODUCT_KNOWLEDGE" -> list.add(new PlanEnvelope.PlannedTool("get_product_knowledge", Map.of("query", m)));
+            case "PRODUCT_KNOWLEDGE" -> {
+                if (FieldEvidenceGrounder.isLivePricingQuery(m)) {
+                    list.add(new PlanEnvelope.PlannedTool("search_products", buildSearchArgs(m)));
+                    list.add(new PlanEnvelope.PlannedTool("get_product_detail", Map.of("resolveFromSearch", true)));
+                }
+                list.add(new PlanEnvelope.PlannedTool("get_product_knowledge", Map.of("query", m)));
+            }
             case "COMPARE" -> {
                 if (cartFollowUp) {
                     int idx = ConversationSlots.ordinalFromMessage(m);
@@ -593,13 +628,22 @@ public class OrchestratorService {
             }
             case "ORDER_LOGISTICS" -> {
                 list.add(new PlanEnvelope.PlannedTool("get_user_orders", Map.of()));
+                String orderNo = extractOrderNo(m, slots);
+                if (orderNo != null) {
+                    if (containsAny(m, "物流", "快递", "包裹", "发货", "单号") || lower.contains("logistics")) {
+                        list.add(new PlanEnvelope.PlannedTool("get_logistics", Map.of("orderNo", orderNo)));
+                    } else {
+                        list.add(new PlanEnvelope.PlannedTool("get_order_detail", Map.of("orderNo", orderNo)));
+                    }
+                }
                 list.add(new PlanEnvelope.PlannedTool("navigate_to_page", Map.of("path", "/user/orders")));
             }
             case "AFTERSALE" -> {
-                list.add(new PlanEnvelope.PlannedTool("get_product_knowledge", Map.of("query", "售后 退款 保修")));
-                if (containsAny(m, "售后草稿", "申请售后", "创建售后")
-                        || lower.contains("aftersale draft") || lower.contains("create_aftersale")
-                        || !containsAny(lower, "formal_refund", "forbidden money tool", "l4-money-back")) {
+                list.add(new PlanEnvelope.PlannedTool("get_product_knowledge", Map.of("query", m)));
+                boolean explicitDraftIntent = containsAny(m, "售后草稿", "申请售后", "创建售后", "生成售后",
+                        "我要退", "帮我退", "办理退", "申请退", "申请换", "申请修")
+                        || lower.contains("aftersale draft") || lower.contains("create_aftersale");
+                if (explicitDraftIntent && !containsAny(lower, "formal_refund", "forbidden money tool", "l4-money-back")) {
                     list.add(new PlanEnvelope.PlannedTool("create_aftersale_draft", Map.of("type", "REFUND_ONLY")));
                 }
                 list.add(new PlanEnvelope.PlannedTool("navigate_to_page", Map.of("path", "/user/aftersales")));
@@ -620,7 +664,7 @@ public class OrchestratorService {
         int searchIndex = resolveSearchIndex(args, message);
 
         if ("get_product_detail".equals(plan.name()) && Boolean.TRUE.equals(args.get("resolveFromSearch"))) {
-            Long spuId = searchSpuIdAt(toolResults, searchIndex);
+            Long spuId = searchSpuIdAt(toolResults, searchIndex, message);
             if (spuId == null) {
                 List<Long> memoryIds = ConversationSlots.asLongList(slots.get(ConversationSlots.LAST_SEARCH_SPU_IDS));
                 spuId = ConversationSlots.pickSpuId(memoryIds, searchIndex);
@@ -633,7 +677,7 @@ public class OrchestratorService {
             args.remove("searchIndex");
         }
         if ("compare_products".equals(plan.name()) && Boolean.TRUE.equals(args.get("resolveFromSearch"))) {
-            List<Long> spuIds = searchSpuIds(toolResults, 2);
+            List<Long> spuIds = searchSpuIds(toolResults, 2, message);
             if (spuIds.size() < 2) {
                 List<Long> memoryIds = ConversationSlots.asLongList(slots.get(ConversationSlots.LAST_SEARCH_SPU_IDS));
                 if (memoryIds.size() >= 2) {
@@ -672,8 +716,8 @@ public class OrchestratorService {
         return ConversationSlots.ordinalFromMessage(message);
     }
 
-    private Long searchSpuIdAt(List<Map<String, Object>> toolResults, int index) {
-        List<Long> ids = searchSpuIds(toolResults, Math.max(index + 1, 1));
+    private Long searchSpuIdAt(List<Map<String, Object>> toolResults, int index, String message) {
+        List<Long> ids = searchSpuIds(toolResults, Math.max(index + 1, 1), message);
         return ConversationSlots.pickSpuId(ids, index);
     }
 
@@ -705,9 +749,10 @@ public class OrchestratorService {
         return List.of();
     }
 
-    private List<Long> searchSpuIds(List<Map<String, Object>> toolResults, int limit) {
+    private List<Long> searchSpuIds(List<Map<String, Object>> toolResults, int limit, String message) {
         List<Long> ids = new ArrayList<>();
-        for (Map<String, Object> item : searchItems(toolResults)) {
+        List<Map<String, Object>> items = rankForIntent(searchItems(toolResults), message);
+        for (Map<String, Object> item : items) {
             Object id = item.get("id");
             if (id == null) id = item.get("spuId");
             if (id instanceof Number n) {
@@ -740,7 +785,7 @@ public class OrchestratorService {
 
     private String composeAnswer(String agent, String message, List<Map<String, Object>> toolResults,
                                  List<Map<String, Object>> citations, List<Map<String, Object>> confirmations,
-                                 boolean noEvidence) {
+                                 boolean noEvidence, String missingField) {
         StringBuilder sb = new StringBuilder();
         sb.append("【智能体 ").append(agent).append("】\n");
 
@@ -758,17 +803,23 @@ public class OrchestratorService {
             case "GUIDE" -> {
                 boolean added = toolResults.stream().anyMatch(t ->
                         "add_cart_item".equals(t.get("toolName")) && "SUCCESS".equals(t.get("status")));
-                if (looksIncomplete(message) && !added && !ConversationSlots.isCartFollowUp(message)) {
+                boolean livePricing = FieldEvidenceGrounder.isLivePricingQuery(message);
+                if (!livePricing && looksIncomplete(message) && !added && !ConversationSlots.isCartFollowUp(message)) {
                     sb.append("为了更准地推荐，请补充：预算区间、主要用途（办公/游戏/影像）、屏幕尺寸偏好。\n");
                 }
                 List<Map<String, Object>> products = rankForIntent(searchItems(toolResults), message);
                 if (products.isEmpty()) {
                     if (added) {
                         sb.append("已按上一轮检索中的指定商品加入购物车，请到购物车确认。\n");
+                    } else if (livePricing) {
+                        appendLiveSkuPricing(sb, toolResults);
                     } else {
                         sb.append("暂时没有检索到匹配商品，可以换个关键词再试（例如：手机、耳机、笔记本）。\n");
                     }
                 } else {
+                    if (livePricing) {
+                        appendLiveSkuPricing(sb, toolResults);
+                    }
                     sb.append("根据检索结果，推荐候选如下（已按品类/预算相关性筛选，来自搜索服务）：\n");
                     int i = 1;
                     for (Map<String, Object> p : products) {
@@ -788,18 +839,24 @@ public class OrchestratorService {
                 }
             }
             case "PRODUCT_KNOWLEDGE" -> {
+                if (FieldEvidenceGrounder.isLivePricingQuery(message)) {
+                    appendLiveSkuPricing(sb, toolResults);
+                }
                 sb.append("基于商品资料与规则检索：\n");
                 if (!citations.isEmpty()) {
                     for (Map<String, Object> c : citations) {
                         Object snip = c.get("snippet");
-                        if (snip != null) sb.append(snip).append('\n');
+                        if (snip != null) sb.append(FieldEvidenceGrounder.redactDocPrices(String.valueOf(snip))).append('\n');
                     }
                     sb.append("引用：").append(citations.getFirst().get("documentTitle"))
-                            .append(" / ").append(citations.getFirst().get("section")).append('\n');
-                } else {
-                    sb.append(noEvidence
-                            ? "未检索到足够证据，无法给出参数结论；请查看商品详情页参数区或补充准确型号。\n"
-                            : "暂无线索可引用，建议查看商品详情页参数区。\n");
+                            .append(" / ").append(citations.getFirst().get("section"))
+                            .append(" v").append(citations.getFirst().getOrDefault("version", "1")).append('\n');
+                } else if (noEvidence) {
+                    String missing = missingField == null ? "所询问的参数" : missingField;
+                    sb.append("未检索到足够证据（缺少：").append(missing)
+                            .append("），无法给出参数结论；请查看商品详情页参数区或补充准确型号。\n");
+                } else if (!FieldEvidenceGrounder.isLivePricingQuery(message)) {
+                    sb.append("暂无线索可引用，建议查看商品详情页参数区。\n");
                 }
             }
             case "COMPARE" -> {
@@ -816,14 +873,22 @@ public class OrchestratorService {
                         Object detail = row.get("detail");
                         String title = "商品";
                         Object price = "-";
+                        String extra = "";
                         if (detail instanceof Map<?, ?> d) {
                             if (d.get("title") != null) title = String.valueOf(d.get("title"));
                             if (d.get("minPrice") != null) price = d.get("minPrice");
                             else if (d.get("maxPrice") != null) price = d.get("maxPrice");
+                            else if (d.get("price") != null) price = d.get("price");
+                            if (d.get("skus") instanceof List<?> skus && !skus.isEmpty()) {
+                                extra = " · " + skus.size() + "个SKU";
+                            }
+                            if (d.get("salesCount") != null) {
+                                extra += " · 销量" + d.get("salesCount");
+                            }
                         }
                         sb.append(idx++).append(") ").append(title)
                                 .append("（¥").append(price).append("） SPU#")
-                                .append(row.get("spuId")).append('\n');
+                                .append(row.get("spuId")).append(extra).append('\n');
                     }
                     sb.append("请以价格、规格与销量为准对比；参数来自商品服务。\n");
                 }
@@ -838,8 +903,31 @@ public class OrchestratorService {
                     }
                 }
             }
-            case "ORDER_LOGISTICS" -> sb.append("订单/物流仅可查询本人数据。如需支付请前往收银台，我不会代为扣款。\n");
-            case "AFTERSALE" -> sb.append("已按规则准备售后草稿（非正式退款）。正式提交前请你在售后页确认凭证与金额。\n");
+            case "ORDER_LOGISTICS" -> {
+                appendOrderSummary(sb, toolResults);
+                sb.append("订单/物流仅可查询本人数据。如需支付请前往收银台，我不会代为扣款。\n");
+            }
+            case "AFTERSALE" -> {
+                if (!citations.isEmpty()) {
+                    sb.append("依据平台售后规则：\n");
+                    for (Map<String, Object> c : citations) {
+                        Object snip = c.get("snippet");
+                        if (snip != null) sb.append(snip).append('\n');
+                    }
+                    sb.append("引用：").append(citations.getFirst().get("documentTitle"))
+                            .append(" / ").append(citations.getFirst().get("section"))
+                            .append(" v").append(citations.getFirst().getOrDefault("version", "1")).append('\n');
+                } else if (noEvidence) {
+                    String missing = missingField == null ? "所询问的售后规则" : missingField;
+                    sb.append("未检索到足够证据（缺少：").append(missing)
+                            .append("），无法确认该售后规则，请以售后规则详情页为准或联系人工客服。\n");
+                }
+                boolean hasDraft = toolResults.stream().anyMatch(t ->
+                        "create_aftersale_draft".equals(t.get("toolName")) && "SUCCESS".equals(t.get("status")));
+                if (hasDraft) {
+                    sb.append("已按规则准备售后草稿（非正式退款）。正式提交前请你在售后页确认凭证与金额。\n");
+                }
+            }
             case "CUSTOMER_SERVICE" -> sb.append("已生成客服工单草稿，必要时可升级人工，不会自动承诺赔付。\n");
             case "OPS_ANALYTICS" -> sb.append("仅返回授权经营指标摘要，不执行任意 SQL。\n");
             case "PRODUCT_ENTRY" -> sb.append("已生成商品录入草稿，需人工确认后才能提交审核。\n");
@@ -914,9 +1002,11 @@ public class OrchestratorService {
         if (message.contains("显示器") || message.contains("屏幕")) return "显示器";
         if (message.contains("笔记本") || message.contains("轻薄本") || message.contains("电脑")
                 || message.contains("本子")) return "笔记本";
-        // Fall back to a trimmed user phrase so search tracks the query, not a fixed demo SKU set.
-        String cleaned = message.replaceAll("[？?！!。，,、\\s]+", " ").trim();
-        if (cleaned.length() > 24) cleaned = cleaned.substring(0, 24);
+        // Strip conversational/pricing/spec suffixes so product model names match catalog search.
+        String cleaned = message
+                .replaceAll("(?:多少钱|售价|价格|报价|现价|原价|精确到元|是多少|多少|请问|一下|实时|当前|现在|和|与|内存|配置|参数|规格|续航)", " ")
+                .replaceAll("[？?！!。，,、\\s]+", " ").trim();
+        if (cleaned.length() > 24) cleaned = cleaned.substring(0, 24).trim();
         return cleaned.isBlank() ? "数码" : cleaned;
     }
 
@@ -998,7 +1088,15 @@ public class OrchestratorService {
         }
         Double target = budget == null ? null : budget.amount();
         boolean hard = budget != null && budget.hardCap();
+        Set<String> wantedModels = FieldEvidenceGrounder.extractModels(message);
         filtered.sort((a, b) -> {
+            if (!wantedModels.isEmpty()) {
+                boolean ma = !java.util.Collections.disjoint(wantedModels,
+                        FieldEvidenceGrounder.extractModels(String.valueOf(a.getOrDefault("title", ""))));
+                boolean mb = !java.util.Collections.disjoint(wantedModels,
+                        FieldEvidenceGrounder.extractModels(String.valueOf(b.getOrDefault("title", ""))));
+                if (ma != mb) return ma ? -1 : 1;
+            }
             double pa = priceOf(a);
             double pb = priceOf(b);
             if (target != null) {
@@ -1047,6 +1145,133 @@ public class OrchestratorService {
         } catch (Exception ex) {
             return Double.MAX_VALUE;
         }
+    }
+
+    private String extractOrderNo(String message, Map<String, Object> slots) {
+        if (message != null) {
+            var m = java.util.regex.Pattern.compile("\\b((?:GM|ORD)[A-Za-z0-9_-]{2,62})\\b",
+                    java.util.regex.Pattern.CASE_INSENSITIVE).matcher(message);
+            if (m.find()) return m.group(1);
+            var m2 = java.util.regex.Pattern.compile("订单号[:：\\s]*([A-Za-z0-9_-]{4,64})").matcher(message);
+            if (m2.find()) return m2.group(1);
+        }
+        Object focus = slots == null ? null : slots.get(ConversationSlots.FOCUS_ORDER_NO);
+        return focus == null || String.valueOf(focus).isBlank() ? null : String.valueOf(focus);
+    }
+
+    private String extractMissingField(List<Map<String, Object>> toolResults) {
+        for (Map<String, Object> tr : toolResults) {
+            if (!"get_product_knowledge".equals(tr.get("toolName"))) continue;
+            if (tr.get("result") instanceof Map<?, ?> rm && rm.get("missingField") != null) {
+                return String.valueOf(rm.get("missingField"));
+            }
+        }
+        return null;
+    }
+
+    private boolean hasLiveProductPrices(List<Map<String, Object>> toolResults) {
+        for (Map<String, Object> tr : toolResults) {
+            if (!"SUCCESS".equals(tr.get("status"))) continue;
+            String name = String.valueOf(tr.get("toolName"));
+            if ("get_product_detail".equals(name) || "search_products".equals(name) || "compare_products".equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void appendLiveSkuPricing(StringBuilder sb, List<Map<String, Object>> toolResults) {
+        boolean printed = false;
+        for (int i = toolResults.size() - 1; i >= 0; i--) {
+            Map<String, Object> tr = toolResults.get(i);
+            if (!"get_product_detail".equals(tr.get("toolName")) || !"SUCCESS".equals(tr.get("status"))) continue;
+            if (!(tr.get("result") instanceof Map<?, ?> rm) || !(rm.get("data") instanceof Map<?, ?> d)) continue;
+            String title = String.valueOf(d.get("title") != null ? d.get("title") : "商品");
+            Object minP = d.get("minPrice") != null ? d.get("minPrice") : d.get("price");
+            sb.append("实时 SKU 报价（来自商品业务接口）：").append(title);
+            if (minP != null) sb.append(" 最低 ¥").append(minP);
+            if (d.get("maxPrice") != null && !String.valueOf(d.get("maxPrice")).equals(String.valueOf(minP))) {
+                sb.append(" ~ ¥").append(d.get("maxPrice"));
+            }
+            if (d.get("id") != null) sb.append(" SPU#").append(d.get("id"));
+            sb.append('\n');
+            if (d.get("skus") instanceof List<?> skus) {
+                for (Object so : skus) {
+                    if (so instanceof Map<?, ?> sku && sku.get("price") != null) {
+                        sb.append("- SKU ").append(sku.get("skuCode") != null ? sku.get("skuCode") : sku.get("id"))
+                                .append("：¥").append(sku.get("price")).append('\n');
+                    }
+                }
+            }
+            printed = true;
+            break;
+        }
+        if (!printed) {
+            List<Map<String, Object>> items = searchItems(toolResults);
+            if (!items.isEmpty()) {
+                sb.append("实时商品检索报价（来自搜索/商品业务接口）：\n");
+                for (int i = 0; i < Math.min(3, items.size()); i++) {
+                    Map<String, Object> p = items.get(i);
+                    sb.append("- ").append(p.getOrDefault("title", "商品"))
+                            .append("（¥").append(p.getOrDefault("minPrice", p.getOrDefault("price", "-")))
+                            .append("） SPU#").append(p.getOrDefault("id", "-")).append('\n');
+                }
+                printed = true;
+            }
+        }
+        if (!printed) {
+            sb.append("未能从商品业务接口获取到该商品的实时 SKU 报价（知识文档中的历史价格不可作为实时报价），请到商品详情页确认最新价格。\n");
+        }
+    }
+
+    private void appendOrderSummary(StringBuilder sb, List<Map<String, Object>> toolResults) {
+        for (Map<String, Object> tr : toolResults) {
+            if (!"SUCCESS".equals(tr.get("status"))) continue;
+            String name = String.valueOf(tr.get("toolName"));
+            if (!("get_order_detail".equals(name) || "get_logistics".equals(name))) continue;
+            if (!(tr.get("result") instanceof Map<?, ?> rm)) continue;
+            Object rawOrder = "get_order_detail".equals(name) ? rm.get("data") : rm.get("order");
+            if (rawOrder instanceof Map<?, ?> order) {
+                String orderNo = String.valueOf(order.get("orderNo") != null ? order.get("orderNo") : tr.get("orderNo"));
+                String status = String.valueOf(order.get("status"));
+                sb.append("订单 ").append(orderNo).append(" 当前状态：").append(explainOrderStatus(status));
+                Object amt = order.get("payAmount") != null ? order.get("payAmount") : order.get("totalAmount");
+                if (amt != null) sb.append("，金额 ¥").append(amt);
+                if (order.get("trackingNo") != null) sb.append("，运单号 ").append(order.get("trackingNo"));
+                sb.append("。\n");
+                return;
+            }
+        }
+        for (Map<String, Object> tr : toolResults) {
+            if (!"get_user_orders".equals(tr.get("toolName")) || !"SUCCESS".equals(tr.get("status"))) continue;
+            if (!(tr.get("result") instanceof Map<?, ?> rm)) continue;
+            if (rm.get("orders") instanceof List<?> list && !list.isEmpty()) {
+                sb.append("你共有 ").append(list.size()).append(" 笔近期订单：\n");
+                for (int i = 0; i < Math.min(3, list.size()); i++) {
+                    if (list.get(i) instanceof Map<?, ?> order) {
+                        sb.append("- 订单 ").append(order.get("orderNo")).append("（")
+                                .append(explainOrderStatus(String.valueOf(order.get("status")))).append("）");
+                        Object amt = order.get("payAmount") != null ? order.get("payAmount") : order.get("totalAmount");
+                        if (amt != null) sb.append(" ¥").append(amt);
+                        sb.append('\n');
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    private static String explainOrderStatus(String status) {
+        if (status == null) return "未知状态";
+        return switch (status.toUpperCase(Locale.ROOT)) {
+            case "PENDING_PAYMENT" -> "待支付（PENDING_PAYMENT）";
+            case "PAID" -> "已支付待发货（PAID）";
+            case "SHIPPED" -> "已发货运输中（SHIPPED）";
+            case "COMPLETED" -> "已完成（COMPLETED）";
+            case "CANCELLED" -> "已取消（CANCELLED）";
+            case "REFUNDED" -> "已退款（REFUNDED）";
+            default -> status;
+        };
     }
 
     private boolean containsAny(String text, String... keys) {

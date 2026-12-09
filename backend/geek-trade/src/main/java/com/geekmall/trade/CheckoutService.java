@@ -44,37 +44,43 @@ class CheckoutService {
 
     @Transactional
     CheckoutPayload preview(long userId, CheckoutController.PreviewRequest request) {
+        String source = normalizeSource(request.source());
         CheckoutAddress address = resolveAddress(userId, request);
-        List<Map<String, Object>> cartRows = cart.selectedRows(userId, request.cartItemIds());
-        if (cartRows.isEmpty()) throw new BusinessException("TR40003", "请选择需要结算的商品");
-        List<Long> skuIds = cartRows.stream().map(r -> number(r.get("sku_id"))).toList();
-        Map<Long, SkuSnapshot> skus = products.snapshots(skuIds).stream().collect(Collectors.toMap(SkuSnapshot::skuId, Function.identity()));
-        List<Map<String, Object>> availabilityRequest = cartRows.stream()
-                .map(r -> Map.<String, Object>of("merchantId", number(r.get("merchant_id")), "skuId", number(r.get("sku_id")), "quantity", integer(r.get("quantity")))).toList();
-        Map<Long, StockAvailability> stock = inventory.availability(availabilityRequest).stream().collect(Collectors.toMap(StockAvailability::skuId, Function.identity()));
-        String levelCode = String.valueOf(member.profile(userId).getOrDefault("levelCode", "NORMAL"));
+        PreviewSource resolved = "BUY_NOW".equals(source)
+                ? loadBuyNowSource(request)
+                : loadCartSource(userId, request.cartItemIds());
+
+        Map<Long, SkuSnapshot> skus = resolved.skus();
+        Map<Long, StockAvailability> stock = resolved.stock();
+        Map<String, Object> profile = Optional.ofNullable(member.profile(userId)).orElse(Map.of());
+        String levelCode = String.valueOf(profile.getOrDefault("levelCode", "NORMAL"));
         BigDecimal memberRate = "GOLD".equals(levelCode) ? new BigDecimal("0.05") : BigDecimal.ZERO;
 
         List<CheckoutItem> raw = new ArrayList<>();
         BigDecimal merchandise = BigDecimal.ZERO;
         BigDecimal memberDiscount = BigDecimal.ZERO;
-        for (Map<String, Object> row : cartRows) {
-            long skuId = number(row.get("sku_id"));
+        for (CheckoutLineInput line : resolved.lines()) {
+            long skuId = line.skuId();
             SkuSnapshot sku = skus.get(skuId);
-            if (sku == null || !"APPROVED".equals(sku.auditStatus()) || !"ON_SALE".equals(sku.saleStatus()) || !"ENABLED".equals(sku.skuStatus()))
-                throw new BusinessException("TR40903", "商品状态已变化，请返回购物车确认");
-            int quantity = integer(row.get("quantity"));
+            requireSaleable(sku);
+            int quantity = line.quantity();
             StockAvailability available = stock.get(skuId);
-            if (available == null || available.availableQty() < quantity) throw new BusinessException("TR40902", sku.title() + " 库存不足");
+            if (available == null || available.availableQty() < quantity) {
+                throw new BusinessException("TR40902", sku.title() + " 库存不足");
+            }
             BigDecimal subtotal = sku.salePrice().multiply(BigDecimal.valueOf(quantity));
             BigDecimal lineMember = subtotal.multiply(memberRate).setScale(2, RoundingMode.DOWN);
             merchandise = merchandise.add(subtotal);
             memberDiscount = memberDiscount.add(lineMember);
-            raw.add(new CheckoutItem(number(row.get("id")), sku.spuId(), sku.skuId(), sku.merchantId(), sku.shopId(), sku.shopName(), sku.title(), sku.coverUrl(), sku.skuCode(), sku.salePrice(), quantity, subtotal, lineMember, subtotal.subtract(lineMember)));
+            raw.add(new CheckoutItem(line.cartItemId(), sku.spuId(), sku.skuId(), sku.merchantId(), sku.shopId(),
+                    sku.shopName(), sku.title(), sku.coverUrl(), sku.skuCode(), sku.salePrice(), quantity,
+                    subtotal, lineMember, subtotal.subtract(lineMember)));
         }
 
         List<PromotionLine> promotionLines = new ArrayList<>();
-        if (memberDiscount.signum() > 0) promotionLines.add(new PromotionLine("MEMBER_PRICE", levelCode, "会员价优惠", memberDiscount));
+        if (memberDiscount.signum() > 0) {
+            promotionLines.add(new PromotionLine("MEMBER_PRICE", levelCode, "会员价优惠", memberDiscount, "黄金会员专享 95 折"));
+        }
 
         BigDecimal afterMember = merchandise.subtract(memberDiscount);
         Map<String, Object> quote = marketing.quote(userId, afterMember, request.userCouponId());
@@ -82,21 +88,30 @@ class CheckoutService {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> quoteLines = (List<Map<String, Object>>) quote.getOrDefault("promotionLines", List.of());
         for (Map<String, Object> line : quoteLines) {
-            promotionLines.add(new PromotionLine(String.valueOf(line.get("type")), String.valueOf(line.get("sourceId")), String.valueOf(line.get("label")), new BigDecimal(String.valueOf(line.get("amount")))));
+            String condition = line.get("condition") != null ? String.valueOf(line.get("condition"))
+                    : ("COUPON".equals(String.valueOf(line.get("type"))) ? "满足优惠券使用门槛可用" : "系统自动参与满减活动");
+            promotionLines.add(new PromotionLine(String.valueOf(line.get("type")), String.valueOf(line.get("sourceId")),
+                    String.valueOf(line.get("label")), new BigDecimal(String.valueOf(line.get("amount"))), condition));
         }
 
         int pointsToUse = request.pointsToUse() == null ? 0 : request.pointsToUse();
+        if (pointsToUse < 0) {
+            throw new BusinessException("TR40002", "积分抵扣数量不能为负");
+        }
         BigDecimal pointsDiscount = BigDecimal.ZERO;
         if (pointsToUse > 0) {
-            int balance = ((Number) member.profile(userId).getOrDefault("pointBalance", 0)).intValue();
+            int balance = ((Number) profile.getOrDefault("pointBalance", 0)).intValue();
             if (pointsToUse > balance) throw new BusinessException("TR40910", "积分不足");
             pointsDiscount = BigDecimal.valueOf(pointsToUse).divide(new BigDecimal("100"), 2, RoundingMode.DOWN);
-            BigDecimal cap = afterMember.subtract(promoDiscount).multiply(new BigDecimal("0.5"));
+            BigDecimal cap = afterMember.subtract(promoDiscount).multiply(new BigDecimal("0.5")).setScale(2, RoundingMode.DOWN);
+            if (cap.signum() < 0) cap = BigDecimal.ZERO;
             if (pointsDiscount.compareTo(cap) > 0) {
-                pointsDiscount = cap;
-                pointsToUse = pointsDiscount.multiply(new BigDecimal("100")).intValue();
+                pointsToUse = cap.multiply(new BigDecimal("100")).intValue();
+                pointsDiscount = BigDecimal.valueOf(pointsToUse).divide(new BigDecimal("100"), 2, RoundingMode.DOWN);
             }
-            if (pointsDiscount.signum() > 0) promotionLines.add(new PromotionLine("POINTS", String.valueOf(pointsToUse), "积分抵扣", pointsDiscount));
+            if (pointsDiscount.signum() > 0) {
+                promotionLines.add(new PromotionLine("POINTS", String.valueOf(pointsToUse), "积分抵扣", pointsDiscount, "100 积分抵扣 ¥1，最高抵扣 50%"));
+            }
         }
 
         BigDecimal totalDiscount = memberDiscount.add(promoDiscount).add(pointsDiscount);
@@ -131,7 +146,7 @@ class CheckoutService {
         String token = UUID.randomUUID().toString();
         Instant expiresAt = Instant.now().plusSeconds(ttlSeconds);
         CheckoutPayload payload = new CheckoutPayload(token, expiresAt, address, merchandise, totalDiscount, BigDecimal.ZERO, merchandise.subtract(totalDiscount),
-                discountType, discountSourceId, request.userCouponId(), pointsToUse, promotionLines, items, groups);
+                discountType, discountSourceId, request.userCouponId(), pointsToUse, promotionLines, items, groups, source);
         try {
             String json = mapper.writeValueAsString(payload);
             String hash = sha256(mapper.writeValueAsString(request));
@@ -143,14 +158,81 @@ class CheckoutService {
         }
     }
 
+    private PreviewSource loadCartSource(long userId, List<Long> cartItemIds) {
+        List<Map<String, Object>> cartRows = cart.selectedRows(userId, cartItemIds);
+        if (cartRows.isEmpty()) throw new BusinessException("TR40003", "请选择需要结算的商品");
+        List<Long> skuIds = cartRows.stream().map(r -> number(r.get("sku_id"))).toList();
+        Map<Long, SkuSnapshot> skus = products.snapshots(skuIds).stream().collect(Collectors.toMap(SkuSnapshot::skuId, Function.identity()));
+        List<Map<String, Object>> availabilityRequest = cartRows.stream()
+                .map(r -> Map.<String, Object>of("merchantId", number(r.get("merchant_id")), "skuId", number(r.get("sku_id")), "quantity", integer(r.get("quantity")))).toList();
+        Map<Long, StockAvailability> stock = inventory.availability(availabilityRequest).stream().collect(Collectors.toMap(StockAvailability::skuId, Function.identity()));
+        List<CheckoutLineInput> lines = cartRows.stream()
+                .map(r -> new CheckoutLineInput(number(r.get("id")), number(r.get("sku_id")), integer(r.get("quantity"))))
+                .toList();
+        return new PreviewSource(lines, skus, stock);
+    }
+
+    private PreviewSource loadBuyNowSource(CheckoutController.PreviewRequest request) {
+        if (request.directItem() != null && request.items() != null && !request.items().isEmpty()) {
+            throw new BusinessException("TR40003", "不能同时指定 directItem 和 items");
+        }
+        List<CheckoutController.DirectItemRequest> requested = request.directItem() != null
+                ? List.of(request.directItem())
+                : request.items();
+        if (requested == null || requested.isEmpty()) {
+            throw new BusinessException("TR40003", "请选择需要结算的商品");
+        }
+        Map<Long, Integer> merged = new LinkedHashMap<>();
+        for (CheckoutController.DirectItemRequest item : requested) {
+            if (item == null || item.skuId() == null || item.quantity() < 1) {
+                throw new BusinessException("TR40003", "购买商品和数量必须有效");
+            }
+            merged.merge(item.skuId(), item.quantity(), Integer::sum);
+        }
+        List<Long> skuIds = List.copyOf(merged.keySet());
+        Map<Long, SkuSnapshot> skus = products.snapshots(skuIds).stream().collect(Collectors.toMap(SkuSnapshot::skuId, Function.identity()));
+        List<Map<String, Object>> availabilityRequest = new ArrayList<>();
+        List<CheckoutLineInput> lines = new ArrayList<>();
+        for (var entry : merged.entrySet()) {
+            SkuSnapshot sku = skus.get(entry.getKey());
+            requireSaleable(sku);
+            availabilityRequest.add(Map.of("merchantId", sku.merchantId(), "skuId", sku.skuId(), "quantity", entry.getValue()));
+            lines.add(new CheckoutLineInput(0L, entry.getKey(), entry.getValue()));
+        }
+        Map<Long, StockAvailability> stock = inventory.availability(availabilityRequest).stream().collect(Collectors.toMap(StockAvailability::skuId, Function.identity()));
+        return new PreviewSource(lines, skus, stock);
+    }
+
+    private static String normalizeSource(String source) {
+        if (source == null || source.isBlank()) return "CART";
+        String normalized = source.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("CART", "BUY_NOW").contains(normalized)) {
+            throw new BusinessException("TR40003", "不支持的结算来源: " + source);
+        }
+        return normalized;
+    }
+
+    private static void requireSaleable(SkuSnapshot sku) {
+        if (sku == null || !"APPROVED".equals(sku.auditStatus()) || !"ON_SALE".equals(sku.saleStatus()) || !"ENABLED".equals(sku.skuStatus())) {
+            throw new BusinessException("TR40903", "商品状态已变化，请返回购物车确认");
+        }
+    }
+
     private CheckoutAddress resolveAddress(long userId, CheckoutController.PreviewRequest request) {
         if (request.addressId() == null) {
             throw new BusinessException("TR40031", "结算必须选择地址簿中的收货地址");
         }
         Map<String, Object> addr = member.address(userId, request.addressId());
-        return new CheckoutAddress(request.addressId(), String.valueOf(addr.get("receiver")), String.valueOf(addr.get("mobile")),
-                String.valueOf(addr.get("regionCode")), String.valueOf(addr.get("detail")));
+        return new CheckoutAddress(request.addressId(), text(addr.get("receiver")), text(addr.get("mobile")),
+                text(addr.get("regionCode")), text(addr.get("detail")));
     }
+
+    private static String text(Object v) {
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    private record CheckoutLineInput(long cartItemId, long skuId, int quantity) {}
+    private record PreviewSource(List<CheckoutLineInput> lines, Map<Long, SkuSnapshot> skus, Map<Long, StockAvailability> stock) {}
 
     CheckoutPayload confirm(long userId, String token) {
         Map<String, Object> row = lookup(userId, token);
@@ -186,7 +268,9 @@ class CheckoutService {
         BigDecimal allocated = BigDecimal.ZERO;
         for (int i = 0; i < raw.size(); i++) {
             CheckoutItem item = raw.get(i);
-            BigDecimal share = i == raw.size() - 1 ? discount.subtract(allocated) : discount.multiply(item.subtotal()).divide(total, 2, RoundingMode.DOWN);
+            BigDecimal share = total.signum() == 0
+                    ? BigDecimal.ZERO
+                    : (i == raw.size() - 1 ? discount.subtract(allocated) : discount.multiply(item.subtotal()).divide(total, 2, RoundingMode.DOWN));
             allocated = allocated.add(share);
             result.add(new CheckoutItem(item.cartItemId(), item.spuId(), item.skuId(), item.merchantId(), item.shopId(), item.shopName(), item.title(), item.coverUrl(), item.skuCode(), item.unitPrice(), item.quantity(), item.subtotal(), share, item.subtotal().subtract(share)));
         }

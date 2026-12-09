@@ -10,12 +10,20 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.*;
@@ -23,6 +31,10 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1")
 class PageAbController {
+    static final String DEFAULT_DENOMINATOR = "ASSIGNED_ELIGIBLE_USERS";
+    static final int DEFAULT_ATTRIBUTION_WINDOW_HOURS = 24;
+    static final String DEFAULT_PAGE_CODE = "HOME";
+
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
 
@@ -31,29 +43,41 @@ class PageAbController {
         this.mapper = mapper;
     }
 
+    ApiResponse<Map<String, Object>> publishedPage(String pageCode, HttpServletRequest r) {
+        return publishedPage(pageCode, null, r);
+    }
+
     @GetMapping("/cms/pages/{pageCode}")
-    ApiResponse<Map<String, Object>> publishedPage(@PathVariable String pageCode, HttpServletRequest r) {
-        var rows = jdbc.queryForList("""
-                SELECT page_code AS pageCode, version_no AS versionNo, title, blocks_json AS blocksJson,
-                       status, published_at AS publishedAt
+    ApiResponse<Map<String, Object>> publishedPage(@PathVariable String pageCode,
+                                                   @RequestParam(required = false) String client,
+                                                   HttpServletRequest r) {
+        var rows = jdbc.query("""
+                SELECT page_code, version_no, title, blocks_json, status, published_at
                 FROM cms_page_version
                 WHERE page_code=? AND status='PUBLISHED'
                 ORDER BY version_no DESC LIMIT 1
-                """, pageCode);
+                """, (rs, n) -> mapPublishedPage(rs), pageCode);
         if (rows.isEmpty()) throw new BusinessException("MK40410", "页面未发布");
         Map<String, Object> page = new LinkedHashMap<>(rows.getFirst());
-        page.put("blocks", parseBlocks(String.valueOf(page.get("blocksJson"))));
-        page.remove("blocksJson");
+        page.put("client", normalizeClient(client));
         return ok(page, r);
     }
 
     @GetMapping("/admin/cms/pages/{pageCode}/versions")
     @PreAuthorize("hasAnyRole('SYSTEM_ADMIN','OPS')")
     ApiResponse<List<Map<String, Object>>> versions(@PathVariable String pageCode, HttpServletRequest r) {
-        return ok(jdbc.queryForList("""
-                SELECT version_no AS versionNo, title, status, published_at AS publishedAt, created_at AS createdAt
+        return ok(jdbc.query("""
+                SELECT version_no, title, status, published_at, created_at
                 FROM cms_page_version WHERE page_code=? ORDER BY version_no DESC
-                """, pageCode), r);
+                """, (rs, n) -> {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("versionNo", rs.getInt("version_no"));
+            row.put("title", rs.getString("title"));
+            row.put("status", rs.getString("status"));
+            row.put("publishedAt", rs.getTimestamp("published_at"));
+            row.put("createdAt", rs.getTimestamp("created_at"));
+            return row;
+        }, pageCode), r);
     }
 
     @GetMapping("/admin/cms/pages/{pageCode}/versions/{versionNo}")
@@ -61,16 +85,16 @@ class PageAbController {
     ApiResponse<Map<String, Object>> versionDetail(@PathVariable String pageCode,
                                                    @PathVariable int versionNo,
                                                    HttpServletRequest r) {
-        var rows = jdbc.queryForList("""
-                SELECT page_code AS pageCode, version_no AS versionNo, title, blocks_json AS blocksJson,
-                       status, published_at AS publishedAt, created_at AS createdAt
+        var rows = jdbc.query("""
+                SELECT page_code, version_no, title, blocks_json, status, published_at, created_at
                 FROM cms_page_version WHERE page_code=? AND version_no=?
-                """, pageCode, versionNo);
+                """, (rs, n) -> {
+            Map<String, Object> row = mapPublishedPage(rs);
+            row.put("createdAt", rs.getTimestamp("created_at"));
+            return row;
+        }, pageCode, versionNo);
         if (rows.isEmpty()) throw new BusinessException("MK40411", "版本不存在");
-        Map<String, Object> page = new LinkedHashMap<>(rows.getFirst());
-        page.put("blocks", parseBlocks(String.valueOf(page.get("blocksJson"))));
-        page.remove("blocksJson");
-        return ok(page, r);
+        return ok(rows.getFirst(), r);
     }
 
     @PostMapping("/admin/cms/pages/{pageCode}/versions")
@@ -101,7 +125,7 @@ class PageAbController {
         String status = jdbc.query("SELECT status FROM cms_page_version WHERE page_code=? AND version_no=?",
                 rs -> rs.next() ? rs.getString(1) : null, pageCode, versionNo);
         if (status == null) throw new BusinessException("MK40411", "版本不存在");
-        if ("PUBLISHED".equals(status)) throw new BusinessException("MK40920", "已发布版本不可直接修改，请新建草稿");
+        if (!"DRAFT".equals(status)) throw new BusinessException("MK40920", "已发布或已归档版本不可直接修改，请新建草稿");
         jdbc.update("""
                 UPDATE cms_page_version SET title=?, blocks_json=? WHERE page_code=? AND version_no=? AND status='DRAFT'
                 """, body.title(), json(body.blocks()), pageCode, versionNo);
@@ -114,11 +138,15 @@ class PageAbController {
     ApiResponse<Map<String, Object>> publish(@PathVariable String pageCode,
                                              @RequestParam int versionNo,
                                              HttpServletRequest r) {
-        int changed = jdbc.update("""
-                UPDATE cms_page_version SET status='PUBLISHED', published_at=CURRENT_TIMESTAMP
-                WHERE page_code=? AND version_no=? AND status IN ('DRAFT','ARCHIVED')
-                """, pageCode, versionNo);
-        if (changed == 0) throw new BusinessException("MK40411", "可发布版本不存在");
+        String status = jdbc.query("SELECT status FROM cms_page_version WHERE page_code=? AND version_no=?",
+                rs -> rs.next() ? rs.getString(1) : null, pageCode, versionNo);
+        if (status == null) throw new BusinessException("MK40411", "可发布版本不存在");
+        if (!"PUBLISHED".equals(status)) {
+            jdbc.update("""
+                    UPDATE cms_page_version SET status='PUBLISHED', published_at=CURRENT_TIMESTAMP
+                    WHERE page_code=? AND version_no=? AND status IN ('DRAFT','ARCHIVED')
+                    """, pageCode, versionNo);
+        }
         jdbc.update("""
                 UPDATE cms_page_version SET status='ARCHIVED'
                 WHERE page_code=? AND version_no<>? AND status='PUBLISHED'
@@ -135,7 +163,8 @@ class PageAbController {
         var rows = jdbc.queryForList(
                 "SELECT id FROM cms_page_version WHERE page_code=? AND version_no=?", pageCode, versionNo);
         if (rows.isEmpty()) throw new BusinessException("MK40411", "版本不存在");
-        jdbc.update("UPDATE cms_page_version SET status='ARCHIVED' WHERE page_code=? AND status='PUBLISHED'", pageCode);
+        jdbc.update("UPDATE cms_page_version SET status='ARCHIVED' WHERE page_code=? AND status='PUBLISHED' AND version_no<>?",
+                pageCode, versionNo);
         jdbc.update("""
                 UPDATE cms_page_version SET status='PUBLISHED', published_at=CURRENT_TIMESTAMP
                 WHERE page_code=? AND version_no=?
@@ -148,55 +177,124 @@ class PageAbController {
                                             @RequestParam(required = false) String userKey,
                                             @AuthenticationPrincipal AuthPrincipal p,
                                             HttpServletRequest r) {
-        var exps = jdbc.queryForList(
-                "SELECT id, status, traffic_percent FROM ab_experiment WHERE experiment_code=?", experimentCode);
-        if (exps.isEmpty() || !"RUNNING".equals(String.valueOf(exps.getFirst().get("status")))) {
+        var exps = jdbc.query("""
+                SELECT id, status, traffic_percent, attribution_window_hours, exposure_denominator, conversion_denominator
+                FROM ab_experiment WHERE experiment_code=?
+                """, (rs, n) -> new ExperimentMeta(
+                rs.getLong("id"),
+                rs.getString("status"),
+                rs.getInt("traffic_percent"),
+                rs.getInt("attribution_window_hours"),
+                rs.getString("exposure_denominator"),
+                rs.getString("conversion_denominator")
+        ), experimentCode);
+        if (exps.isEmpty() || !"RUNNING".equals(exps.getFirst().status())) {
             throw new BusinessException("MK40412", "实验未运行");
         }
-        long expId = ((Number) exps.getFirst().get("id")).longValue();
-        String key = userKey != null ? userKey : (p == null ? r.getRemoteAddr() : String.valueOf(p.userId()));
-        var existing = jdbc.queryForList(
-                "SELECT variant_code AS variantCode FROM ab_assignment WHERE experiment_id=? AND user_key=?", expId, key);
-        if (!existing.isEmpty()) {
-            return ok(variantPayload(experimentCode, String.valueOf(existing.getFirst().get("variantCode")), expId), r);
+        ExperimentMeta exp = exps.getFirst();
+        String key = resolveVisitorKey(userKey, p, r);
+
+        if (!isEligibleForTraffic(exp.id(), key, exp.trafficPercent())) {
+            return ok(unassignedPayload(experimentCode, exp), r);
         }
-        String variant = pickVariant(expId, key);
-        jdbc.update("""
-                INSERT INTO ab_assignment(id,experiment_id,user_key,variant_code,assigned_at)
-                VALUES(?,?,?,?,?)
-                """, DistributedId.next(), expId, key, variant, Timestamp.from(Instant.now()));
-        return ok(variantPayload(experimentCode, variant, expId), r);
+
+        var existing = jdbc.query(
+                "SELECT variant_code FROM ab_assignment WHERE experiment_id=? AND user_key=?",
+                (rs, n) -> rs.getString("variant_code"), exp.id(), key);
+        if (!existing.isEmpty()) {
+            return ok(variantPayload(experimentCode, existing.getFirst(), exp), r);
+        }
+
+        String variant = pickVariant(exp.id(), key);
+        try {
+            jdbc.update("""
+                    INSERT INTO ab_assignment(id,experiment_id,user_key,variant_code,assigned_at)
+                    VALUES(?,?,?,?,?)
+                    """, DistributedId.next(), exp.id(), key, variant, Timestamp.from(Instant.now()));
+        } catch (DuplicateKeyException dup) {
+            var raced = jdbc.query(
+                    "SELECT variant_code FROM ab_assignment WHERE experiment_id=? AND user_key=?",
+                    (rs, n) -> rs.getString("variant_code"), exp.id(), key);
+            if (!raced.isEmpty()) {
+                variant = raced.getFirst();
+            }
+        }
+        return ok(variantPayload(experimentCode, variant, exp), r);
     }
 
     @PostMapping("/admin/marketing/ab")
     @PreAuthorize("hasRole('SYSTEM_ADMIN')")
     @Transactional
     ApiResponse<Map<String, Object>> createExperiment(@Valid @RequestBody ExperimentBody body, HttpServletRequest r) {
+        int trafficPercent = body.trafficPercent() == null ? 100 : body.trafficPercent();
+        if (trafficPercent < 0 || trafficPercent > 100) {
+            throw new BusinessException("MK40012", "实验总流量比例必须在 0 到 100 之间");
+        }
+        int attributionWindowHours = body.attributionWindowHours() == null
+                ? DEFAULT_ATTRIBUTION_WINDOW_HOURS : body.attributionWindowHours();
+        if (attributionWindowHours < 1 || attributionWindowHours > 720) {
+            throw new BusinessException("MK40013", "归因窗口小时数必须在 1 到 720 之间");
+        }
+        if (body.variants().isEmpty() || body.variants().stream().mapToInt(VariantBody::weight).sum() <= 0) {
+            throw new BusinessException("MK40014", "实验变体权重之和必须大于 0");
+        }
+        String exposureDenom = normalizeDenominator(body.exposureDenominator());
+        String conversionDenom = normalizeDenominator(body.conversionDenominator());
+
         long id = DistributedId.next();
         jdbc.update("""
-                INSERT INTO ab_experiment(id,experiment_code,name,status,traffic_percent,created_at)
-                VALUES(?,?,?,'RUNNING',?,?)
-                """, id, body.experimentCode(), body.name(), body.trafficPercent() == null ? 100 : body.trafficPercent(),
-                Timestamp.from(Instant.now()));
+                INSERT INTO ab_experiment(id,experiment_code,name,status,traffic_percent,attribution_window_hours,exposure_denominator,conversion_denominator,created_at)
+                VALUES(?,?,?,'RUNNING',?,?,?,?,?)
+                """, id, body.experimentCode(), body.name(), trafficPercent, attributionWindowHours,
+                exposureDenom, conversionDenom, Timestamp.from(Instant.now()));
         for (var v : body.variants()) {
             jdbc.update("INSERT INTO ab_variant(id,experiment_id,variant_code,weight,config_json) VALUES(?,?,?,?,?)",
                     DistributedId.next(), id, v.code(), v.weight(), json(v.config() == null ? Map.of() : v.config()));
         }
-        return ok(Map.of("experimentId", id, "experimentCode", body.experimentCode(), "status", "RUNNING"), r);
+        return ok(Map.of(
+                "experimentId", id,
+                "experimentCode", body.experimentCode(),
+                "status", "RUNNING",
+                "trafficPercent", trafficPercent,
+                "attributionWindowHours", attributionWindowHours,
+                "exposureDenominator", exposureDenom,
+                "conversionDenominator", conversionDenom), r);
     }
 
     @GetMapping("/admin/marketing/ab")
     @PreAuthorize("hasAnyRole('SYSTEM_ADMIN','OPS')")
     ApiResponse<List<Map<String, Object>>> listExperiments(HttpServletRequest r) {
-        List<Map<String, Object>> exps = jdbc.queryForList("""
-                SELECT e.id, e.experiment_code AS experimentCode, e.name, e.status, e.traffic_percent AS trafficPercent,
-                       e.created_at AS createdAt,
-                       (SELECT COUNT(1) FROM ab_variant v WHERE v.experiment_id=e.id) AS variantCount,
-                       (SELECT COUNT(1) FROM ab_assignment a WHERE a.experiment_id=e.id) AS assignmentCount,
-                       COALESCE((SELECT weight FROM ab_variant v WHERE v.experiment_id=e.id AND v.variant_code='A' LIMIT 1), 50) AS baselineWeight,
-                       COALESCE((SELECT weight FROM ab_variant v WHERE v.experiment_id=e.id AND v.variant_code='B' LIMIT 1), 50) AS variantWeight
+        List<Map<String, Object>> exps = jdbc.query("""
+                SELECT e.id, e.experiment_code, e.name, e.status, e.traffic_percent,
+                       e.attribution_window_hours, e.exposure_denominator, e.conversion_denominator,
+                       e.created_at,
+                       (SELECT COUNT(1) FROM ab_variant v WHERE v.experiment_id=e.id) AS variant_count,
+                       (SELECT COUNT(1) FROM ab_assignment a WHERE a.experiment_id=e.id) AS assignment_count,
+                       COALESCE((SELECT weight FROM ab_variant v WHERE v.experiment_id=e.id AND v.variant_code='A' LIMIT 1), 50) AS baseline_weight,
+                       COALESCE((SELECT weight FROM ab_variant v WHERE v.experiment_id=e.id AND v.variant_code='B' LIMIT 1), 50) AS variant_weight
                 FROM ab_experiment e ORDER BY e.created_at DESC LIMIT 100
-                """);
+                """, (rs, n) -> {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", rs.getLong("id"));
+            row.put("experimentCode", rs.getString("experiment_code"));
+            row.put("name", rs.getString("name"));
+            row.put("status", rs.getString("status"));
+            row.put("trafficPercent", rs.getInt("traffic_percent"));
+            int windowHours = rs.getInt("attribution_window_hours");
+            String expDenom = rs.getString("exposure_denominator");
+            String convDenom = rs.getString("conversion_denominator");
+            row.put("attributionWindowHours", windowHours);
+            row.put("exposureDenominator", expDenom);
+            row.put("conversionDenominator", convDenom);
+            row.put("exposureDefinition", "仅统计命中总流量并进入分组的合格访客");
+            row.put("conversionDefinition", "以已分组合格访客为分母，统计 " + windowHours + " 小时归因窗口内转化");
+            row.put("createdAt", rs.getTimestamp("created_at"));
+            row.put("variantCount", rs.getLong("variant_count"));
+            row.put("assignmentCount", rs.getLong("assignment_count"));
+            row.put("baselineWeight", rs.getInt("baseline_weight"));
+            row.put("variantWeight", rs.getInt("variant_weight"));
+            return row;
+        });
         return ok(exps, r);
     }
 
@@ -210,41 +308,128 @@ class PageAbController {
         return ok(Map.of("experimentCode", experimentCode, "status", "PAUSED"), r);
     }
 
-    private Map<String, Object> variantPayload(String code, String variant, long expId) {
-        var rows = jdbc.queryForList(
-                "SELECT config_json FROM ab_variant WHERE experiment_id=? AND variant_code=?", expId, variant);
+    private Map<String, Object> mapPublishedPage(ResultSet rs) throws SQLException {
+        Map<String, Object> page = new LinkedHashMap<>();
+        page.put("pageCode", rs.getString("page_code"));
+        page.put("versionNo", rs.getInt("version_no"));
+        page.put("title", rs.getString("title"));
+        page.put("blocks", parseBlocks(rs.getString("blocks_json")));
+        page.put("status", rs.getString("status"));
+        page.put("publishedAt", rs.getTimestamp("published_at"));
+        return page;
+    }
+
+    private Map<String, Object> variantPayload(String code, String variant, ExperimentMeta exp) {
+        var rows = jdbc.query(
+                "SELECT config_json FROM ab_variant WHERE experiment_id=? AND variant_code=?",
+                (rs, n) -> rs.getString("config_json"), exp.id(), variant);
         Map<String, Object> config = Map.of();
         if (!rows.isEmpty()) {
             try {
-                config = mapper.readValue(String.valueOf(rows.getFirst().get("config_json")), new TypeReference<>() {});
+                config = mapper.readValue(rows.getFirst(), new TypeReference<>() {});
             } catch (Exception ignored) {
             }
         }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("experimentCode", code);
+        data.put("assigned", true);
+        data.put("eligible", true);
         data.put("variantCode", variant);
         data.put("config", config);
+        data.put("trafficPercent", exp.trafficPercent());
+        data.put("attributionWindowHours", exp.attributionWindowHours());
+        data.put("exposureDenominator", exp.exposureDenominator());
+        data.put("conversionDenominator", exp.conversionDenominator());
         return data;
     }
 
+    private Map<String, Object> unassignedPayload(String code, ExperimentMeta exp) {
+        Map<String, Object> defaultConfig = new LinkedHashMap<>();
+        defaultConfig.put("pageCode", DEFAULT_PAGE_CODE);
+        defaultConfig.put("isDefault", true);
+        defaultConfig.put("label", "默认页");
+        try {
+            var published = jdbc.query("""
+                    SELECT version_no, title FROM cms_page_version
+                    WHERE page_code=? AND status='PUBLISHED' ORDER BY version_no DESC LIMIT 1
+                    """, (rs, n) -> Map.<String, Object>of(
+                    "versionNo", rs.getInt("version_no"),
+                    "title", rs.getString("title")
+            ), DEFAULT_PAGE_CODE);
+            if (!published.isEmpty()) {
+                defaultConfig.putAll(published.getFirst());
+            }
+        } catch (DataAccessException ignored) {
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("experimentCode", code);
+        data.put("assigned", false);
+        data.put("eligible", false);
+        data.put("variantCode", "DEFAULT");
+        data.put("defaultPageCode", DEFAULT_PAGE_CODE);
+        data.put("fallbackToDefault", true);
+        data.put("config", defaultConfig);
+        data.put("trafficPercent", exp.trafficPercent());
+        data.put("attributionWindowHours", exp.attributionWindowHours());
+        data.put("exposureDenominator", exp.exposureDenominator());
+        data.put("conversionDenominator", exp.conversionDenominator());
+        return data;
+    }
+
+    static boolean isEligibleForTraffic(long expId, String visitorKey, int trafficPercent) {
+        if (trafficPercent <= 0) return false;
+        if (trafficPercent >= 100) return true;
+        int bucket = hashBucket(expId + ":" + visitorKey + ":traffic", 100);
+        return bucket < trafficPercent;
+    }
+
     private String pickVariant(long expId, String key) {
-        var variants = jdbc.queryForList(
-                "SELECT variant_code, weight FROM ab_variant WHERE experiment_id=? ORDER BY variant_code", expId);
+        var variants = jdbc.query(
+                "SELECT variant_code, weight FROM ab_variant WHERE experiment_id=? ORDER BY variant_code",
+                (rs, n) -> new VariantWeight(rs.getString("variant_code"), rs.getInt("weight")), expId);
         if (variants.isEmpty()) return "A";
-        int total = variants.stream().mapToInt(v -> ((Number) v.get("weight")).intValue()).sum();
-        if (total <= 0) return String.valueOf(variants.getFirst().get("variant_code"));
-        int bucket = Math.floorMod(key.hashCode(), total);
+        int total = variants.stream().mapToInt(VariantWeight::weight).sum();
+        if (total <= 0) return variants.getFirst().code();
+        int bucket = hashBucket(expId + ":" + key + ":variant", total);
         int acc = 0;
         for (var v : variants) {
-            acc += ((Number) v.get("weight")).intValue();
-            if (bucket < acc) return String.valueOf(v.get("variant_code"));
+            acc += v.weight();
+            if (bucket < acc) return v.code();
         }
-        return String.valueOf(variants.getFirst().get("variant_code"));
+        return variants.getFirst().code();
+    }
+
+    private static int hashBucket(String input, int modulus) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            long unsigned = Integer.toUnsignedLong(ByteBuffer.wrap(digest).getInt());
+            return (int) (unsigned % modulus);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String resolveVisitorKey(String userKey, AuthPrincipal p, HttpServletRequest r) {
+        if (userKey != null && !userKey.isBlank()) return userKey.trim();
+        if (p != null) return String.valueOf(p.userId());
+        String addr = r.getRemoteAddr();
+        return (addr != null && !addr.isBlank()) ? addr : "anonymous";
+    }
+
+    private static String normalizeClient(String client) {
+        if (client == null || client.isBlank()) return "PC";
+        return client.trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static String normalizeDenominator(String denom) {
+        return (denom == null || denom.isBlank()) ? DEFAULT_DENOMINATOR : denom.trim();
     }
 
     private List<Map<String, Object>> parseBlocks(String json) {
+        if (json == null || json.isBlank()) return List.of();
         try {
-            return mapper.readValue(json, new TypeReference<>() {});
+            List<Map<String, Object>> parsed = mapper.readValue(json, new TypeReference<>() {});
+            return parsed == null ? List.of() : parsed;
         } catch (Exception e) {
             return List.of();
         }
@@ -262,8 +447,18 @@ class PageAbController {
         return ApiResponse.success(d, String.valueOf(r.getAttribute("requestId")));
     }
 
+    private record ExperimentMeta(long id, String status, int trafficPercent, int attributionWindowHours,
+                                  String exposureDenominator, String conversionDenominator) {}
+    private record VariantWeight(String code, int weight) {}
+
     record PageBody(@NotBlank String title, @NotNull List<Map<String, Object>> blocks) {}
     record ExperimentBody(@NotBlank String experimentCode, @NotBlank String name, Integer trafficPercent,
-                          @NotNull List<VariantBody> variants) {}
+                          Integer attributionWindowHours, String exposureDenominator, String conversionDenominator,
+                          @NotNull List<VariantBody> variants) {
+        ExperimentBody(String experimentCode, String name, Integer trafficPercent, List<VariantBody> variants) {
+            this(experimentCode, name, trafficPercent, DEFAULT_ATTRIBUTION_WINDOW_HOURS,
+                    DEFAULT_DENOMINATOR, DEFAULT_DENOMINATOR, variants);
+        }
+    }
     record VariantBody(@NotBlank String code, int weight, Map<String, Object> config) {}
 }

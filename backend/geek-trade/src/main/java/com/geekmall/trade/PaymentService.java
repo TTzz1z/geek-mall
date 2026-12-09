@@ -2,6 +2,9 @@ package com.geekmall.trade;
 
 import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.domain.DistributedId;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -18,6 +21,7 @@ import java.util.*;
 
 @Service
 class PaymentService {
+    private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
     private final UnavailableRealPaymentAdapters adapters;
@@ -59,6 +63,8 @@ class PaymentService {
         Map<String, Object> result = new LinkedHashMap<>(adapter.create(paymentNo));
         result.put("amount", order.get("payable_amount"));
         result.put("channel", adapter.channel());
+        log.info("trade.payment.created orderNo={} paymentNo={} channel={} requestId={}",
+                request.orderNo(), paymentNo, adapter.channel(), MDC.get("request_id"));
         return result;
     }
 
@@ -104,6 +110,9 @@ class PaymentService {
         }
         String hash = CheckoutService.sha256(canonical);
         CallbackResult result = tx.execute(status -> process(channel.toUpperCase(Locale.ROOT), body, hash));
+        log.info("trade.payment.callback orderNo={} paymentNo={} eventId={} channel={} status={} replay={} requestId={}",
+                result.orderNo(), body.paymentNo(), body.callbackId(), channel.toUpperCase(Locale.ROOT),
+                result.status(), result.replay(), MDC.get("request_id"));
         return Map.of(
                 "paymentNo", body.paymentNo(),
                 "orderNo", Objects.requireNonNullElse(result.orderNo(), ""),
@@ -114,32 +123,35 @@ class PaymentService {
     void createFulfillments(String orderNo) {
         long userId = jdbc.queryForObject("SELECT user_id FROM trade_order WHERE order_no=?", Long.class, orderNo);
         var plans = jdbc.queryForList("""
-                SELECT fp.warehouse_id AS warehouseId,fp.sku_id AS skuId,fp.quantity,
-                       s.merchant_id AS merchantId,i.id AS orderItemId
+                SELECT fp.warehouse_id AS warehouseId, fp.sku_id AS skuId, fp.quantity,
+                       s.merchant_id AS merchantId, i.id AS orderItemId
                 FROM trade_fulfillment_plan fp
                 JOIN trade_order_item i ON i.sub_order_id=fp.sub_order_id AND i.sku_id=fp.sku_id
                 JOIN trade_sub_order s ON s.id=i.sub_order_id
                 JOIN trade_order o ON o.id=fp.order_id
                 WHERE o.order_no=?
+                ORDER BY s.merchant_id, fp.warehouse_id, i.id
                 """, orderNo);
-        Map<Long, List<Map<String, Object>>> grouped = new LinkedHashMap<>();
+        Map<FulfillmentGroupKey, List<Map<String, Object>>> grouped = new LinkedHashMap<>();
         for (var p : plans) {
-            long wh = ((Number) p.get("warehouseId")).longValue();
-            grouped.computeIfAbsent(wh, k -> new ArrayList<>()).add(p);
+            long merchantId = ((Number) p.get("merchantId")).longValue();
+            long warehouseId = ((Number) p.get("warehouseId")).longValue();
+            grouped.computeIfAbsent(new FulfillmentGroupKey(merchantId, warehouseId), k -> new ArrayList<>()).add(p);
         }
         for (var e : grouped.entrySet()) {
-            var items = e.getValue();
-            long merchantId = ((Number) items.getFirst().get("merchantId")).longValue();
-            var payloadItems = items.stream()
+            FulfillmentGroupKey key = e.getKey();
+            var payloadItems = e.getValue().stream()
                     .map(i -> Map.of("orderItemId", i.get("orderItemId"), "skuId", i.get("skuId"), "quantity", i.get("quantity")))
                     .toList();
             inventory.createFulfillment(Map.of(
                     "orderNo", orderNo,
                     "userId", userId,
-                    "merchantId", merchantId,
-                    "warehouseId", e.getKey(),
+                    "merchantId", key.merchantId(),
+                    "warehouseId", key.warehouseId(),
                     "items", payloadItems));
         }
+        log.info("trade.payment.fulfillments_created orderNo={} groupCount={} requestId={}",
+                orderNo, grouped.size(), MDC.get("request_id"));
     }
 
     void returnLatePayment(String paymentNo) {
@@ -158,9 +170,13 @@ class PaymentService {
                 jdbc.update("UPDATE trade_payment SET status='LATE_RETURNED',updated_at=CURRENT_TIMESTAMP WHERE payment_no=? AND status='LATE_SUCCESS'", paymentNo);
                 jdbc.update("UPDATE trade_payment_callback SET process_status='RETURNED',detail='CHANNEL_RETURN_CONFIRMED',processed_at=CURRENT_TIMESTAMP WHERE payment_no=? AND process_status='RETURN_PENDING'", paymentNo);
             });
+            log.info("trade.payment.late_return_succeeded orderNo={} paymentNo={} requestId={}",
+                    row.get("order_no"), paymentNo, MDC.get("request_id"));
         } catch (Exception error) {
             String detail = String.valueOf(error.getMessage());
             jdbc.update("UPDATE trade_late_payment_return SET status='RETRY',retry_count=retry_count+1,last_error=?,updated_at=CURRENT_TIMESTAMP WHERE payment_no=? AND status<>'SUCCESS'", detail.substring(0, Math.min(490, detail.length())), paymentNo);
+            log.warn("trade.payment.late_return_retry orderNo={} paymentNo={} requestId={} error={}",
+                    row.get("order_no"), paymentNo, MDC.get("request_id"), error.getClass().getSimpleName());
             throw error;
         }
     }
@@ -274,6 +290,9 @@ class PaymentService {
 
     private static boolean secureEquals(String a, String b) {
         return b != null && MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private record FulfillmentGroupKey(long merchantId, long warehouseId) {
     }
 
     record CallbackResult(String orderNo, String status, boolean replay) {

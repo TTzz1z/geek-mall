@@ -98,6 +98,21 @@ public final class ConversationSlots {
                         slots.put(LAST_SKU_ID, n.longValue());
                     }
                 }
+                case "get_order_detail" -> {
+                    Object orderNo = res.get("orderNo");
+                    if (orderNo != null && !String.valueOf(orderNo).isBlank()) {
+                        slots.put(FOCUS_ORDER_NO, String.valueOf(orderNo));
+                    }
+                }
+                case "get_user_orders" -> {
+                    Object orders = res.get("orders");
+                    if (orders instanceof List<?> list && !list.isEmpty() && list.getFirst() instanceof Map<?, ?> first) {
+                        Object orderNo = first.get("orderNo");
+                        if (orderNo != null && !String.valueOf(orderNo).isBlank()) {
+                            slots.putIfAbsent(FOCUS_ORDER_NO, String.valueOf(orderNo));
+                        }
+                    }
+                }
                 default -> {
                 }
             }

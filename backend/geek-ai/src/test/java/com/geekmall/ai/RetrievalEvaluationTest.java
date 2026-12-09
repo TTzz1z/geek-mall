@@ -50,4 +50,27 @@ class RetrievalEvaluationTest {
         assertTrue(((Number) report.get("p95LatencyMs")).doubleValue() >= 0);
         assertEquals(false, report.get("passesProvisionalThresholds"));
     }
+
+    @Test
+    void v3DatasetSeparatesDevAndTestWithExplicitProvenanceAndRequiredCategories() throws Exception {
+        List<RetrievalEvaluation.Judgment> cases;
+        try (var input = new ClassPathResource("eval/retrieval-v3.json").getInputStream()) {
+            cases = new ObjectMapper().readValue(input, new TypeReference<>() {});
+        }
+        assertTrue(cases.size() >= 55);
+        assertEquals(cases.size(), cases.stream().map(RetrievalEvaluation.Judgment::id).distinct().count());
+        assertEquals(cases.size(), cases.stream().map(RetrievalEvaluation.Judgment::query).distinct().count());
+        var devQueries = cases.stream().filter(c -> "DEV".equals(c.split())).map(RetrievalEvaluation.Judgment::query).collect(java.util.stream.Collectors.toSet());
+        var testQueries = cases.stream().filter(c -> "TEST".equals(c.split())).map(RetrievalEvaluation.Judgment::query).collect(java.util.stream.Collectors.toSet());
+        assertTrue(java.util.Collections.disjoint(devQueries, testQueries));
+        for (String split : List.of("DEV", "TEST")) {
+            var selected = cases.stream().filter(c -> split.equals(c.split())).toList();
+            assertTrue(selected.size() >= 25);
+            assertTrue(selected.stream().allMatch(c -> c.annotationProvenance() != null && !c.annotationProvenance().isBlank()));
+            assertTrue(selected.stream().allMatch(c -> c.expectedAction() != null && !c.expectedAction().isBlank()));
+            for (String cat : List.of("SUPPORTED", "VERSION", "NEAR_NEIGHBOR_MISSING", "LIVE_PRICE", "MISSING_FIELD", "STALE_DOC", "CROSS_SCOPE")) {
+                assertTrue(selected.stream().anyMatch(c -> cat.equals(c.category())), split + " missing " + cat);
+            }
+        }
+    }
 }

@@ -1,27 +1,28 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import AdminPage from './views/AdminPage.vue'
-import LoginView from './views/LoginView.vue'
 import { canAccessPath } from './rbac'
 import { useSessionStore } from './session'
-import ProductManagementView from './views/ProductManagementView.vue'
-import MerchantManagementView from './views/MerchantManagementView.vue'
-import InventoryView from './views/InventoryView.vue'
-import SearchOperationsView from './views/SearchOperationsView.vue'
-import CatalogConfigView from './views/CatalogConfigView.vue'
-import FulfillmentAftersaleView from './views/FulfillmentAftersaleView.vue'
-import ArbitrationView from './views/ArbitrationView.vue'
-import CmsHomeView from './views/CmsHomeView.vue'
-import MerchantAuthView from './views/MerchantAuthView.vue'
-import FlagshipCertView from './views/FlagshipCertView.vue'
-import DashboardView from './views/DashboardView.vue'
-import MarketingSeckillView from './views/MarketingSeckillView.vue'
-import SettlementAdminView from './views/SettlementAdminView.vue'
-import ServiceTicketView from './views/ServiceTicketView.vue'
-import AbTestView from './views/AbTestView.vue'
-import AiOpsView from './views/AiOpsView.vue'
-import SystemUsersView from './views/SystemUsersView.vue'
-import SystemRolesView from './views/SystemRolesView.vue'
-import SystemLogsView from './views/SystemLogsView.vue'
+
+const AdminPage = () => import('./views/AdminPage.vue')
+const LoginView = () => import('./views/LoginView.vue')
+const ProductManagementView = () => import('./views/ProductManagementView.vue')
+const MerchantManagementView = () => import('./views/MerchantManagementView.vue')
+const InventoryView = () => import('./views/InventoryView.vue')
+const SearchOperationsView = () => import('./views/SearchOperationsView.vue')
+const CatalogConfigView = () => import('./views/CatalogConfigView.vue')
+const FulfillmentAftersaleView = () => import('./views/FulfillmentAftersaleView.vue')
+const ArbitrationView = () => import('./views/ArbitrationView.vue')
+const CmsHomeView = () => import('./views/CmsHomeView.vue')
+const MerchantAuthView = () => import('./views/MerchantAuthView.vue')
+const FlagshipCertView = () => import('./views/FlagshipCertView.vue')
+const DashboardView = () => import('./views/DashboardView.vue')
+const MarketingSeckillView = () => import('./views/MarketingSeckillView.vue')
+const SettlementAdminView = () => import('./views/SettlementAdminView.vue')
+const ServiceTicketView = () => import('./views/ServiceTicketView.vue')
+const AbTestView = () => import('./views/AbTestView.vue')
+const AiOpsView = () => import('./views/AiOpsView.vue')
+const SystemUsersView = () => import('./views/SystemUsersView.vue')
+const SystemRolesView = () => import('./views/SystemRolesView.vue')
+const SystemLogsView = () => import('./views/SystemLogsView.vue')
 
 const page = (path: string, title: string, permission: string) => ({ path, component: AdminPage, meta: { title, permission } })
 export const router = createRouter({ history: createWebHistory(), routes: [

@@ -131,8 +131,15 @@ class TradeRecoveryJobs {
 
     private void retryRefund(String aftersaleNo) throws Exception {
         if (refunds.settle(aftersaleNo)) return;
+        var existing = jdbc.queryForList("SELECT status FROM trade_refund WHERE aftersale_id=?", aftersaleNo);
+        if (!existing.isEmpty()) {
+            throw new IllegalStateException("退款记录状态不可结算: " + existing.getFirst().get("status"));
+        }
         var task = jdbc.queryForMap("SELECT payload_json FROM trade_compensation_task WHERE task_type='REFUND' AND business_no=? ORDER BY updated_at DESC LIMIT 1", aftersaleNo);
         var payload = mapper.readValue(String.valueOf(task.get("payload_json")), java.util.Map.class);
+        if (payload.get("orderNo") == null || payload.get("orderItemId") == null || payload.get("quantity") == null) {
+            throw new IllegalStateException("退款记录尚未生成");
+        }
         BigDecimal approved = payload.get("approvedAmount") == null ? null : new BigDecimal(String.valueOf(payload.get("approvedAmount")));
         refunds.refund(String.valueOf(payload.get("orderNo")), ((Number) payload.get("orderItemId")).longValue(), aftersaleNo,
                 ((Number) payload.get("quantity")).intValue(), approved);

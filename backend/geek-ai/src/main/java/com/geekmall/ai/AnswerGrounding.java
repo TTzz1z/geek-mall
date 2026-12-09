@@ -82,6 +82,9 @@ public final class AnswerGrounding {
             String amount = prices.group(1) == null ? prices.group(2) : prices.group(1);
             BigDecimal price = new BigDecimal(amount.replace(",", "")).stripTrailingZeros();
             if (!allowed.prices.contains(price)) {
+                if (allowed.budgets.contains(price) && isBudgetContext(groundedCandidate, prices.start(), prices.end())) {
+                    continue;
+                }
                 return new Result(safeDraft, true, false, List.of("ungrounded_price:" + price));
             }
         }
@@ -92,22 +95,33 @@ public final class AnswerGrounding {
     private static Allowed collectAllowed(List<Map<String, Object>> toolResults) {
         Set<Long> spus = new LinkedHashSet<>();
         Set<BigDecimal> prices = new LinkedHashSet<>();
+        Set<BigDecimal> budgets = new LinkedHashSet<>();
         Set<String> titles = new LinkedHashSet<>();
-        if (toolResults == null) return new Allowed(spus, prices, titles);
+        if (toolResults == null) return new Allowed(spus, prices, budgets, titles);
         for (Map<String, Object> tr : toolResults) {
             if (!"SUCCESS".equals(tr.get("status"))) continue;
             String name = String.valueOf(tr.get("toolName"));
+            if ("search_products".equals(name) && tr.get("arguments") instanceof Map<?, ?> args) {
+                addPrice(budgets, args.get("budget"));
+                addPrice(budgets, args.get("priceMax"));
+                addPrice(budgets, args.get("priceMin"));
+            }
             Object result = tr.get("result");
             if (!(result instanceof Map<?, ?> rm)) continue;
             if ("search_products".equals(name)) {
+                addPrice(budgets, rm.get("budget"));
+                addPrice(budgets, rm.get("priceMax"));
+                addPrice(budgets, rm.get("priceMin"));
                 collectFromSearch(rm, spus, prices, titles);
             } else if ("compare_products".equals(name)) {
                 collectFromCompare(rm, spus, prices, titles);
             } else if ("get_product_detail".equals(name)) {
                 collectFromDetail(rm, spus, prices, titles);
+            } else if ("get_user_orders".equals(name) || "get_order_detail".equals(name) || "get_logistics".equals(name)) {
+                collectFromOrders(rm, prices);
             }
         }
-        return new Allowed(spus, prices, titles);
+        return new Allowed(spus, prices, budgets, titles);
     }
 
     @SuppressWarnings("unchecked")
@@ -122,6 +136,7 @@ public final class AnswerGrounding {
             if (id instanceof Number n) spus.add(n.longValue());
             addPrice(prices, m.get("minPrice"));
             addPrice(prices, m.get("maxPrice"));
+            addPrice(prices, m.get("price"));
             Object title = m.get("title");
             if (title != null) titles.add(String.valueOf(title));
         }
@@ -141,6 +156,8 @@ public final class AnswerGrounding {
                 if (id instanceof Number n) spus.add(n.longValue());
                 addPrice(prices, d.get("minPrice"));
                 addPrice(prices, d.get("maxPrice"));
+                addPrice(prices, d.get("price"));
+                collectSkuPrices(d.get("skus"), prices);
                 if (d.get("title") != null) titles.add(String.valueOf(d.get("title")));
             }
         }
@@ -154,7 +171,45 @@ public final class AnswerGrounding {
         if (id instanceof Number n) spus.add(n.longValue());
         addPrice(prices, d.get("minPrice"));
         addPrice(prices, d.get("maxPrice"));
+        addPrice(prices, d.get("price"));
+        collectSkuPrices(d.get("skus"), prices);
         if (d.get("title") != null) titles.add(String.valueOf(d.get("title")));
+    }
+
+    private static void collectSkuPrices(Object skusRaw, Set<BigDecimal> prices) {
+        if (!(skusRaw instanceof List<?> list)) return;
+        for (Object o : list) {
+            if (o instanceof Map<?, ?> sku) {
+                addPrice(prices, sku.get("price"));
+            }
+        }
+    }
+
+    private static void collectFromOrders(Map<?, ?> rm, Set<BigDecimal> prices) {
+        for (Object container : new Object[]{rm.get("data"), rm.get("orders"), rm.get("order")}) {
+            if (container instanceof Map<?, ?> m) {
+                addOrderAmounts(m, prices);
+            } else if (container instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item instanceof Map<?, ?> m) addOrderAmounts(m, prices);
+                }
+            }
+        }
+    }
+
+    private static void addOrderAmounts(Map<?, ?> m, Set<BigDecimal> prices) {
+        addPrice(prices, m.get("payAmount"));
+        addPrice(prices, m.get("totalAmount"));
+        addPrice(prices, m.get("amount"));
+        if (m.get("items") instanceof List<?> items) {
+            for (Object it : items) {
+                if (it instanceof Map<?, ?> im) {
+                    addPrice(prices, im.get("price"));
+                    addPrice(prices, im.get("payAmount"));
+                    addPrice(prices, im.get("totalAmount"));
+                }
+            }
+        }
     }
 
     private static void addPrice(Set<BigDecimal> prices, Object v) {
@@ -166,5 +221,14 @@ public final class AnswerGrounding {
         return hay.toLowerCase(Locale.ROOT).contains(needle.toLowerCase(Locale.ROOT));
     }
 
-    private record Allowed(Set<Long> spuIds, Set<BigDecimal> prices, Set<String> titles) {}
+    private static boolean isBudgetContext(String text, int start, int end) {
+        String before = text.substring(Math.max(0, start - 16), start).toLowerCase(Locale.ROOT);
+        String after = text.substring(end, Math.min(text.length(), end + 12)).toLowerCase(Locale.ROOT);
+        return before.contains("预算") || before.contains("不超过") || before.contains("低于") || before.contains("under")
+                || before.contains("within") || before.contains("budget")
+                || after.contains("以内") || after.contains("以下") || after.contains("左右") || after.contains("预算")
+                || after.contains("之内");
+    }
+
+    private record Allowed(Set<Long> spuIds, Set<BigDecimal> prices, Set<BigDecimal> budgets, Set<String> titles) {}
 }

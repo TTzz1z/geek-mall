@@ -9,6 +9,7 @@
     "build": "uni build && node ./scripts/flatten-h5-dist.mjs",
     "build:h5": "uni build && node ./scripts/flatten-h5-dist.mjs",
     "build:mp-weixin": "uni build -p mp-weixin",
+    "test": "vitest run",
     "typecheck": "vue-tsc --noEmit",
     "type-check": "vue-tsc --noEmit"
   },
@@ -30,7 +31,9 @@
     "@dcloudio/uni-mp-xhs": "3.0.0-4080420251103001",
     "@dcloudio/uni-quickapp-webview": "3.0.0-4080420251103001",
     "@geek-mall/api-types": "workspace:*",
+    "@geek-mall/business-enums": "workspace:*",
     "@geek-mall/design-tokens": "workspace:*",
+    "@geek-mall/shared-utils": "workspace:*",
     "pinia": "2.2.6",
     "vue": "3.5.13",
     "vue-i18n": "^9.1.9"

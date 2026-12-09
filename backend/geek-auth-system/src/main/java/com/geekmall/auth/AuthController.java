@@ -1,8 +1,10 @@
 package com.geekmall.auth;
 
 import com.geekmall.common.api.ApiResponse;
+import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.security.AuthPrincipal;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -24,35 +26,65 @@ import java.util.Map;
 @RequestMapping("/api/v1")
 class AuthController {
     private final AuthService authService;
+    private final AuthProperties properties;
 
-    AuthController(AuthService authService) {
+    AuthController(AuthService authService, AuthProperties properties) {
         this.authService = authService;
+        this.properties = properties;
     }
 
     @PostMapping("/auth/login/password")
-    ApiResponse<AuthService.TokenPair> login(@Valid @RequestBody LoginRequest body, HttpServletRequest request) {
+    ApiResponse<AuthService.TokenPair> login(@Valid @RequestBody LoginRequest body,
+                                             HttpServletRequest request, HttpServletResponse response) {
         String deviceId = request.getHeader("X-Device-Id");
-        return ApiResponse.success(authService.login(body.username(), body.password().toCharArray(), deviceId,
-                requestId(request)), requestId(request));
+        String reqId = requestId(request);
+        AuthService.TokenPair tokens = authService.login(body.username(), body.password().toCharArray(), deviceId, reqId);
+        AuthCookieSupport.setAuthCookies(request, response, tokens, properties);
+        return ApiResponse.success(tokens, reqId);
     }
 
     @PostMapping("/auth/register")
-    ApiResponse<AuthService.TokenPair> register(@Valid @RequestBody RegisterRequest body, HttpServletRequest request) {
+    ApiResponse<AuthService.TokenPair> register(@Valid @RequestBody RegisterRequest body,
+                                                HttpServletRequest request, HttpServletResponse response) {
         String deviceId = request.getHeader("X-Device-Id");
-        return ApiResponse.success(authService.register(body.username(), body.password().toCharArray(), deviceId,
-                requestId(request)), requestId(request));
+        String reqId = requestId(request);
+        AuthService.TokenPair tokens = authService.register(body.username(), body.password().toCharArray(), deviceId, reqId);
+        AuthCookieSupport.setAuthCookies(request, response, tokens, properties);
+        return ApiResponse.success(tokens, reqId);
     }
 
     @PostMapping("/auth/refresh")
-    ApiResponse<AuthService.TokenPair> refresh(@Valid @RequestBody RefreshRequest body, HttpServletRequest request) {
-        return ApiResponse.success(authService.refresh(body.refreshToken()), requestId(request));
+    ApiResponse<AuthService.TokenPair> refresh(@Valid @RequestBody(required = false) RefreshRequest body,
+                                               HttpServletRequest request, HttpServletResponse response) {
+        String reqId = requestId(request);
+        String refreshToken = body == null ? null : body.refreshToken();
+        if (refreshToken == null || refreshToken.isBlank()) {
+            refreshToken = AuthCookieSupport.extractCookie(request, AuthCookieSupport.REFRESH_COOKIE);
+            if (refreshToken == null || refreshToken.isBlank()) {
+                throw new BusinessException("AU40103", "缺少刷新凭证");
+            }
+            if (!AuthCookieSupport.validCsrf(request)) {
+                throw new BusinessException("AU40302", "CSRF 校验失败，请刷新页面重试");
+            }
+        }
+        AuthService.TokenPair rotated = authService.refresh(refreshToken, reqId);
+        AuthCookieSupport.setAuthCookies(request, response, rotated, properties);
+        return ApiResponse.success(rotated, reqId);
     }
 
     @PostMapping("/auth/logout")
-    ApiResponse<Void> logout(@Valid @RequestBody RefreshRequest body,
-                             @AuthenticationPrincipal AuthPrincipal principal, HttpServletRequest request) {
-        authService.logout(body.refreshToken(), principal.userId(), requestId(request));
-        return ApiResponse.success(null, requestId(request));
+    ApiResponse<Void> logout(@Valid @RequestBody(required = false) RefreshRequest body,
+                             @AuthenticationPrincipal AuthPrincipal principal,
+                             HttpServletRequest request, HttpServletResponse response) {
+        String reqId = requestId(request);
+        String refreshToken = body == null ? null : body.refreshToken();
+        if (refreshToken == null || refreshToken.isBlank()) {
+            refreshToken = AuthCookieSupport.extractCookie(request, AuthCookieSupport.REFRESH_COOKIE);
+        }
+        String accessToken = resolveAccessToken(request);
+        authService.logout(refreshToken, accessToken, principal.userId(), reqId);
+        AuthCookieSupport.clearAuthCookies(request, response, properties);
+        return ApiResponse.success(null, reqId);
     }
 
     @GetMapping("/auth/session")
@@ -84,7 +116,8 @@ class AuthController {
                                                        @RequestParam String status,
                                                        @AuthenticationPrincipal AuthPrincipal principal,
                                                        HttpServletRequest request) {
-        return ApiResponse.success(authService.setUserStatus(id, status, principal.userId()), requestId(request));
+        String reqId = requestId(request);
+        return ApiResponse.success(authService.setUserStatus(id, status, principal.userId(), reqId), reqId);
     }
 
     @GetMapping("/admin/roles")
@@ -115,6 +148,18 @@ class AuthController {
         return ApiResponse.success(authService.adminAuditLogs(limit == null ? 100 : limit), requestId(request));
     }
 
+    private static String resolveAccessToken(HttpServletRequest request) {
+        Object attr = request.getAttribute(AuthCookieSupport.AUTH_ACCESS_TOKEN_ATTR);
+        if (attr instanceof String token && !token.isBlank()) {
+            return token;
+        }
+        String authorization = request.getHeader("Authorization");
+        if (authorization != null && authorization.startsWith("Bearer ")) {
+            return authorization.substring(7).trim();
+        }
+        return AuthCookieSupport.extractCookie(request, AuthCookieSupport.ACCESS_COOKIE);
+    }
+
     private static String requestId(HttpServletRequest request) {
         return String.valueOf(request.getAttribute("requestId"));
     }
@@ -127,6 +172,6 @@ class AuthController {
                            @NotBlank @Size(min = 8, max = 64) String password) {
     }
 
-    record RefreshRequest(@NotBlank @Size(max = 256) String refreshToken) {
+    record RefreshRequest(@Size(max = 256) String refreshToken) {
     }
 }

@@ -7,6 +7,7 @@ import { tradeApi } from '../api/trade'
 import { useCartSummaryStore } from '../stores/cart-summary'
 import { authPath, isLoggedIn } from '../auth'
 import { productCover } from '../catalog/covers'
+import { formatPrice } from '../utils/trade-helpers'
 
 const router = useRouter()
 const store = useCartSummaryStore()
@@ -74,10 +75,13 @@ onMounted(load)
         <RouterLink class="account-cta ghost" :to="authPath('login', { reason: 'cart', redirect: '/cart' })">已有账号登录</RouterLink>
       </div>
     </div>
-    <div v-else-if="loading" class="trade-state">正在同步购物车…</div>
+    <div v-else-if="loading" class="trade-state" aria-live="polite">正在同步购物车…</div>
     <div v-else-if="error" class="trade-state error" role="alert">
       <p>{{ error }}</p>
-      <RouterLink :to="authPath('login', { redirect: '/cart' })">登录后查看购物车</RouterLink>
+      <div class="retry-actions">
+        <button type="button" class="account-cta ghost" @click="load">重试</button>
+        <RouterLink class="account-cta" :to="authPath('login', { redirect: '/cart' })">登录后查看购物车</RouterLink>
+      </div>
     </div>
     <div v-else-if="!cart?.itemCount" class="trade-empty">
       <ShoppingCart :size="42" />
@@ -107,14 +111,14 @@ onMounted(load)
               <strong>{{ item.titleSnapshot || `商品 #${item.spuId}` }}</strong>
               <small>SKU {{ item.skuId }} · 库存 {{ item.availableQty }}</small>
               <em v-if="item.invalidReason">{{ item.invalidReason }}</em>
-              <em v-else-if="item.priceChanged">价格已由 ¥{{ Number(item.addedPrice).toLocaleString() }} 更新</em>
+              <em v-else-if="item.priceChanged">价格已由 {{ formatPrice(item.addedPrice) }} 更新</em>
             </label>
-            <div class="quantity-stepper">
-              <button type="button" :disabled="item.quantity <= 1" @click="update(item.id, { quantity: item.quantity - 1 })">−</button>
-              <span>{{ item.quantity }}</span>
-              <button type="button" :disabled="item.quantity >= item.availableQty" @click="update(item.id, { quantity: item.quantity + 1 })">＋</button>
+            <div class="quantity-stepper" role="group" :aria-label="`${item.titleSnapshot || '商品'} 数量`">
+              <button type="button" aria-label="减少数量" :disabled="item.quantity <= 1" @click="update(item.id, { quantity: item.quantity - 1 })">−</button>
+              <span aria-live="polite">{{ item.quantity }}</span>
+              <button type="button" aria-label="增加数量" :disabled="item.quantity >= item.availableQty" @click="update(item.id, { quantity: item.quantity + 1 })">＋</button>
             </div>
-            <strong class="line-price">¥{{ Number(item.lineAmount).toLocaleString() }}</strong>
+            <strong class="line-price">{{ formatPrice(item.lineAmount) }}</strong>
             <button class="icon-button" type="button" aria-label="删除商品" @click="remove(item.id)"><Trash :size="19" /></button>
           </div>
         </article>
@@ -124,7 +128,7 @@ onMounted(load)
         <h2>订单摘要</h2>
         <dl>
           <div><dt>已选商品</dt><dd>{{ cart?.selectedCount }} 件</dd></div>
-          <div><dt>商品金额</dt><dd>¥{{ Number(cart?.selectedAmount ?? 0).toLocaleString() }}</dd></div>
+          <div><dt>商品金额</dt><dd>{{ formatPrice(cart?.selectedAmount ?? 0) }}</dd></div>
           <div><dt>优惠</dt><dd>结算页计算</dd></div>
         </dl>
         <button type="button" :disabled="!selectedIds.length" @click="checkout">去结算 <ArrowRight :size="18" /></button>

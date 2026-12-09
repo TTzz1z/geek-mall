@@ -61,9 +61,15 @@ public class ToolExecutor {
             }
             case "compare_products" -> compareProducts(a.get("spuIds"));
             case "get_product_knowledge" -> {
-                var cites = telemetry.stage("rag", () -> rag.retrieve(str(a.get("query"), "参数"), 3, knowledgeScope));
-                yield Map.of("citations", cites.stream().map(HybridRagService.Citation::asMap).toList(),
-                        "evidence", rag.buildEvidence(cites));
+                String q = str(a.get("query"), "参数");
+                var assessment = telemetry.stage("rag", () -> rag.retrieveWithAssessment(q, 3, knowledgeScope));
+                var cites = assessment.citations();
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("citations", cites.stream().map(HybridRagService.Citation::asMap).toList());
+                out.put("evidence", rag.buildEvidence(cites));
+                out.put("noEvidence", cites.isEmpty());
+                if (assessment.missingField() != null) out.put("missingField", assessment.missingField());
+                yield out;
             }
             case "navigate_to_page" -> Map.of("path", str(a.get("path"), "/"), "action", "NAVIGATE");
             case "get_cart" -> requireUser(userId, getCart(userToken));

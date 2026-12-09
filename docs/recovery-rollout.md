@@ -42,3 +42,57 @@ Prometheus 恢复告警已添加规则用例。缺少 Broker/数据库观测时�
 源码依赖和实际 AI 运行镜像都比较基线与当前提交，新增 HIGH/CRITICAL 以及 HIGH 升为 CRITICAL 会使 CI 失败。运行镜像基线使用对应旧提交的 Jar 和 Dockerfile，以同一扫描标签和同一漏洞数据库比较 OS 与嵌套 Jar；报告包含实际镜像 ID 和提交标签。现有漏洞仍需平台治理，门禁成功不代表零漏洞。
 
 首次 AI 镜像扫描发现 10 条 CRITICAL、33 条 HIGH，其中 Guava CVE-2026-102554 未被源码扫描列出。本轮将常规 Maven Guava 依赖固定到 [33.7.2-jre](https://github.com/google/guava/releases/tag/v33.7.2) 并通过完整验证；运行镜像仍从 `nacos-client-2.4.2.jar` 检出内嵌的 Guava 32.1.3-android，这种 shaded 副本不能被 POM 覆盖。基线与当前镜像均为 43 条发现，新增为 0，不宣称该 CVE 已彻底修复；Nacos/平台升级保留为独立工作。运行镜像差异检查已经具有阻断作用。
+
+## Batch 01 · 跨店履约与退货归属迁移
+
+### 本机库只读盘点结果
+
+- 对当前本地 Compose MySQL 执行只读审计：`geek_inventory.inventory_fulfillment` 共 `0` 行、跨商家归属错配 `0` 行；`geek_inventory.inventory_sku_stock` 中 `warehouse_id=9001` 由 `4` 个商家（`2000`、`2001`、`2002`、`2003`）共享。
+- 其他环境在执行迁移前，必须先运行只读盘点 SQL，按 `PICKING`（未发货）、`PARTIAL_SHIPPED`/`SHIPPED`（已发货）和 `COMPLETED`（已结算/完成）分别统计归属错配行：
+
+```sql
+SELECT f.status,
+       COUNT(DISTINCT f.id) AS mismatched_fulfillments,
+       COUNT(*) AS mismatched_items
+FROM geek_inventory.inventory_fulfillment f
+JOIN geek_inventory.inventory_fulfillment_item fi ON fi.fulfillment_id = f.id
+JOIN geek_trade.trade_order_item oi ON oi.id = fi.order_item_id
+JOIN geek_trade.trade_sub_order so ON so.id = oi.sub_order_id
+WHERE f.merchant_id <> so.merchant_id
+GROUP BY f.status
+ORDER BY FIELD(f.status, 'PICKING', 'PARTIAL_SHIPPED', 'SHIPPED', 'COMPLETED');
+```
+
+- 仅允许对未进入发货流程的 `PICKING` 错配行在维护窗口内清理或按 `(order_no, merchant_id, warehouse_id)` 重建；**历史上已发货（`PARTIAL_SHIPPED`/`SHIPPED`）或已结算（`COMPLETED`）的错配记录涉及物流轨迹与商家结算口径，未经业务明确授权不得自动改写。**
+
+### 分阶段发布顺序
+
+1. 部署数据库迁移 `V7__fulfillment_merchant_warehouse_scope.sql`，将 `inventory_fulfillment` 唯一键从 `uk_fulfillment_order_warehouse(order_no, warehouse_id)` 切换为 `uk_fulfillment_order_merchant_warehouse(order_no, merchant_id, warehouse_id)`。
+2. 暂停旧版 `geek-trade` 中仍在按旧 `(orderNo, warehouseId)` 分组写履约单的 `CREATE_FULFILLMENT` 补偿/定时工作器，避免新旧分组规则并发混写。
+3. 升级并启动 `geek-inventory-fulfillment`（按 `(order_no, merchant_id, warehouse_id)` 建单与幂等校验，且仓审联动携带履约归属与发货数量明细）和 `geek-aftersale-service`（仓审入库前置校验商家、订单号、订单行及可退已发数量）。
+4. 升级并启动新版 `geek-trade`（`PaymentService.createFulfillments` 按 `(merchantId, warehouseId)` 分组建单、`OrderService.activate` 按商家归属匹配 `sub_order_id`）。
+5. 恢复 `CREATE_FULFILLMENT` 工作器，并执行 `scripts/db-consistency-check.ps1` 核对 `fulfillment_merchant_ownership_mismatch = 0`。
+
+### 回退边界
+
+- 一旦新版本在任意同订单同仓场景下写入了多商户履约记录（即同一 `(order_no, warehouse_id)` 下存在多条不同 `merchant_id` 的记录），**不可直接回退 `V7` 或恢复旧唯一键 `uk_fulfillment_order_warehouse(order_no, warehouse_id)`**；必须先对这些同订单同仓多商户记录完成业务对账、分单归并与冲突消解后，才能恢复旧唯一约束并回退二进制。
+
+## Batch 10 · 隔离故障恢复演练与发布回退边界
+
+### 演练实测记录（2026-12-09）
+
+- **告警规则单测**：`promtool test rules recovery-alerts.test.yml` 通过（`SUCCESS`，覆盖 `TradeRecoveryBacklogAged`、`TradeRecoveryManualAttention`、`TradeRecoveryLeaseExpired`、`TradeLateReturnPending`、`DomainEventDeadLetters`）。
+- **隔离恢复演练**：`python scripts/service-recovery-check.py` 在一次性 MySQL 8.4 / RabbitMQ 4.0 容器中运行 7 个真实服务进程，总耗时 **139.48s**，3/3 场景全部通过（`payment_recovery=PASS`、`refund_recovery=PASS`、`broker_recovery=PASS`）：
+  - **支付回调后 Trade 进程崩溃恢复**：恢复耗时 **12.07s**，恢复后积压最老时长 **0s**，重复支付回调命中 `replay=true`，仅生成 1 条履约单（零重复副作用）。
+  - **退款期间 Settlement 进程中断恢复**：恢复耗时 **14.81s**（至售后单 `COMPLETED`），恢复后积压最老时长 **0s**，3 次幂等重试绑定同一 `refundNo`，零重复扣账。
+  - **RabbitMQ 中断与重放恢复**：Broker 重启后 **< 5s** 恢复消费，Outbox 积压与 DLQ 深度均清零，`event_consume_log` 保证零重复消费副作用。
+- **结构化关联日志**：订单创建（`OrderService`）、支付与履约（`PaymentService`、`FulfillmentController`）、退款同步（`RefundService`、`AftersaleRefundJob`）与商品索引（`SearchService`）均已输出带 `orderNo` / `requestId` / `eventId` 的结构化日志，零 PII、指标标签低基数有界。
+
+### 人工介入路径与数据/应用回退兼容边界
+
+- **人工介入路径**：
+  1. 触发 `TradeRecoveryManualAttention`（`state="MANUAL"`）或 `TradeLateReturnPending` 时，按 `orderNo` / `paymentNo` 核对 `trade_compensation_task` 与只读视图 `trade_historical_refund_reconciliation`，严禁未经渠道对账直接篡改历史 `SUCCESS` 记录。
+  2. 触发 `DomainEventDeadLetters` 时，由 `SYSTEM_ADMIN` 调用 Trade/Inventory 死信管理接口按白名单分批重放（单批 ≤ 100 条，保持 `eventId` 不变，确认原队列入队后再 ACK 死信）。
+- **数据 / 应用回退兼容边界**：
+  - **不可直接回退旧二进制/旧 Schema**：Trade V8/V9（`PAYMENT_AFTER_CLOSE` 按 `paymentNo` 索引）、Inventory V7（`(order_no, merchant_id, warehouse_id)` 多商户同仓唯一键）、AI V7–V9（候选激活与 `index_uuid`）写入新格式数据后，必须向前修复发布，不得直接回滚旧二进制或强退 Flyway 迁移。
+  - **可独立按镜像回退**：无状态前端 SPA（`mall-web`、`admin-web`、`mobile-uniapp`、`ops-screen`）、网关路由、以及仅增加关联日志/告警规则的观测变更，可按不可变镜像标签独立回退且不影响数据兼容性。
