@@ -123,9 +123,10 @@ public class HybridRagService {
         var filters = new ArrayList<Map<String, Object>>();
         filters.add(Map.of("term", Map.of("kbCode", scope)));
         filters.add(Map.of("term", Map.of("scopeType", "PUBLIC")));
+        var fallbacks = new ArrayList<String>();
         var lexicalHits = recallHits(Map.of("size", candidates, "_source", false,
                 "query", Map.of("bool", Map.of("filter", filters, "must", Map.of("multi_match",
-                        Map.of("query", query, "fields", List.of("title^2", "content")))))), requireBackends);
+                        Map.of("query", query, "fields", List.of("title^2", "content")))))), requireBackends, fallbacks, "ELASTICSEARCH_LEXICAL_UNAVAILABLE");
         Map<Long, Double> lexicalScores = new HashMap<>();
         List<Long> lexical = new ArrayList<>();
         for (Hit h : lexicalHits) {
@@ -136,12 +137,13 @@ public class HybridRagService {
         Map<Long, Double> semanticScores = new HashMap<>();
         if (embeddings.enabled()) {
             try {
+                var vector = embeddings.query(query);
                 var vectorFilters = new ArrayList<>(filters);
                 vectorFilters.add(Map.of("term", Map.of("embeddingModel", embeddings.model())));
                 var semHits = recallHits(Map.of("size", candidates, "_source", false, "knn",
-                        Map.of("field", "embedding", "query_vector", embeddings.query(query), "k", candidates,
+                        Map.of("field", "embedding", "query_vector", vector, "k", candidates,
                                 "num_candidates", candidates * 4, "filter", vectorFilters,
-                                "similarity", minimumSimilarity > 0 ? minimumSimilarity : 0.45)), requireBackends);
+                                "similarity", minimumSimilarity > 0 ? minimumSimilarity : 0.45)), requireBackends, fallbacks, "ELASTICSEARCH_VECTOR_UNAVAILABLE");
                 List<Long> semIds = new ArrayList<>();
                 for (Hit h : semHits) {
                     semIds.add(h.id());
@@ -149,8 +151,10 @@ public class HybridRagService {
                 }
                 semantic = semIds;
             } catch (RuntimeException e) {
-                if (requireBackends) throw new BusinessException("AI50315", "语义检索不可用，无法完成评测");
-                log.warn("Semantic recall unavailable ({})", e.getClass().getSimpleName());
+                if (e instanceof BusinessException business) throw business;
+                if (requireBackends) throw new BusinessException("AI50315", "EMBEDDING_UNAVAILABLE");
+                fallbacks.add("EMBEDDING_UNAVAILABLE");
+                log.warn("Embedding unavailable ({})", e.getClass().getSimpleName());
             }
         }
         Map<Long, Double> ranking = reciprocalRanks(lexical, semantic);
@@ -160,7 +164,7 @@ public class HybridRagService {
         }
         if (ranking.isEmpty()) {
             return new RetrievalAssessment(List.of(), FieldEvidenceGrounder.describeRequestedField(query, scope),
-                    List.of("NO_CANDIDATE"), false);
+                    List.of("NO_CANDIDATE"), false, List.copyOf(fallbacks));
         }
         String placeholders = ranking.keySet().stream().map(id -> "?").collect(Collectors.joining(","));
         List<Object> parameters = new ArrayList<>(ranking.keySet());
@@ -249,7 +253,7 @@ public class HybridRagService {
         }
         return new RetrievalAssessment(admittedCitations,
                 admittedCitations.isEmpty() ? firstMissingField : null,
-                rejectedReasons, hadCandidates);
+                rejectedReasons, hadCandidates, List.copyOf(fallbacks));
     }
 
     double minFallbackCoverage() { return minFallbackCoverage; }
@@ -257,7 +261,11 @@ public class HybridRagService {
     boolean fieldGroundingEnabled() { return fieldGroundingEnabled; }
 
     record RetrievalAssessment(List<Citation> citations, String missingField,
-                               List<String> rejectedReasons, boolean hasCandidateMention) {}
+                               List<String> rejectedReasons, boolean hasCandidateMention, List<String> fallbacks) {
+        RetrievalAssessment(List<Citation> citations, String missingField, List<String> rejectedReasons, boolean hasCandidateMention) {
+            this(citations, missingField, rejectedReasons, hasCandidateMention, List.of());
+        }
+    }
     private record Hit(long id, double score) {}
 
     String embeddingModel() {
@@ -265,6 +273,78 @@ public class HybridRagService {
     }
 
     double minimumSimilarity() { return minimumSimilarity; }
+
+    Map<String, Object> benchmarkIndex() {
+        if (!indexingComplete()) throw new BusinessException("AI50315", "Index generation is incomplete");
+        var corpus = jdbc.queryForList("""
+                SELECT kb.kb_code,kb.scope_type,kb.status,d.source_type,d.source_id,d.title,d.version_no,
+                    d.parse_status,d.activation_status,c.chunk_no,c.content,c.metadata_json,c.id
+                FROM knowledge_chunk c JOIN knowledge_document d ON d.id=c.document_id
+                JOIN knowledge_base kb ON kb.id=d.kb_id
+                ORDER BY kb.kb_code,kb.scope_type,d.source_type,d.source_id,d.version_no,d.title,c.chunk_no,c.content
+                """);
+        var active = new ArrayList<Long>();
+        for (var row : corpus) {
+            long id = ((Number) row.remove("id")).longValue();
+            if ("PUBLIC".equals(row.get("scope_type")) && "ENABLED".equals(row.get("status"))
+                    && "READY".equals(row.get("parse_status")) && "ACTIVE".equals(row.get("activation_status"))) {
+                active.add(id);
+            }
+        }
+        if (active.isEmpty()) throw new BusinessException("AI50315", "Benchmark corpus is empty");
+        long inventory = indexCount(Map.of("match_all", Map.of()));
+        long covered = 0;
+        for (int start = 0; start < active.size(); start += 500) {
+            var ids = active.subList(start, Math.min(start + 500, active.size()));
+            var filters = new ArrayList<Object>();
+            filters.add(Map.of("ids", Map.of("values", ids)));
+            if (embeddings.enabled()) {
+                filters.add(Map.of("exists", Map.of("field", "embedding")));
+                filters.add(Map.of("term", Map.of("embeddingModel", embeddings.model())));
+            }
+            covered += indexCount(Map.of("bool", Map.of("filter", filters)));
+        }
+        var result = new LinkedHashMap<String, Object>(indexStatus());
+        result.put("activeChunks", active.size());
+        result.put("coveredChunks", covered);
+        result.put("indexedChunks", inventory);
+        result.put("coverageComplete", inventory == active.size() && covered == active.size());
+        try {
+            byte[] encoded = mapper.writeValueAsBytes(corpus);
+            var digest = java.security.MessageDigest.getInstance("SHA-256").digest(encoded);
+            result.put("corpusSha256", java.util.HexFormat.of().formatHex(digest));
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot hash benchmark corpus", e);
+        }
+        var stats = es.get().uri("/{index}/_stats/store", index).retrieve().body(JsonNode.class);
+        long bytes = stats.path("_all").path("primaries").path("store").path("size_in_bytes").asLong(-1);
+        if (bytes <= 0) throw new BusinessException("AI50315", "Index disk measurement is unavailable");
+        result.put("diskBytes", bytes);
+        return result;
+    }
+
+    private long indexCount(Map<String, ?> query) {
+        var response = es.post().uri("/{index}/_count", index).body(Map.of("query", query)).retrieve().body(JsonNode.class);
+        if (response == null || !response.path("count").isIntegralNumber()
+                || response.path("_shards").path("failed").asInt() > 0) {
+            throw new BusinessException("AI50315", "Index coverage measurement is incomplete");
+        }
+        return response.path("count").asLong();
+    }
+
+    Map<String, Object> benchmarkEmbedding() {
+        JsonNode tag = embeddings.verifyPin();
+        int dimensions = embeddings.query("极客商城检索验证").size();
+        for (var model : embeddings.ollama("/api/ps").path("models")) {
+            if (tag.path("digest").asText().equals(model.path("digest").asText()) && model.path("size").asLong() > 0) {
+                return Map.of("digest", tag.path("digest").asText(),
+                        "quantization", tag.path("details").path("quantization_level").asText(),
+                        "dimensions", dimensions, "modelDiskBytes", tag.path("size").asLong(),
+                        "modelMemoryBytes", model.path("size").asLong(), "modelVramBytes", model.path("size_vram").asLong());
+            }
+        }
+        throw new BusinessException("AI50315", "Expected embedding model is not loaded");
+    }
 
     boolean indexingComplete() {
         // A reusable ES name alone cannot prove that SQL success belongs to this physical index.
@@ -288,10 +368,12 @@ public class HybridRagService {
                 """, Boolean.class, profile(((Number) states.getFirst().get("generation")).longValue())));
     }
 
-    private List<Hit> recallHits(Map<String, Object> request, boolean requireBackend) {
+    private List<Hit> recallHits(Map<String, Object> request, boolean requireBackend,
+                                 List<String> fallbacks, String failure) {
         try {
             JsonNode result = es.post().uri("/{index}/_search", index).body(request).retrieve().body(JsonNode.class);
-            if (result == null || !result.path("hits").path("hits").isArray()) {
+            if (result == null || !result.path("hits").path("hits").isArray()
+                    || result.path("timed_out").asBoolean() || result.path("_shards").path("failed").asInt() > 0) {
                 throw new IllegalStateException("invalid Elasticsearch response");
             }
             var hits = new ArrayList<Hit>();
@@ -300,8 +382,9 @@ public class HybridRagService {
             }
             return hits;
         } catch (RuntimeException e) {
-            if (requireBackend) throw new BusinessException("AI50315", "Elasticsearch 不可用，无法完成评测");
-            log.warn("Elasticsearch recall unavailable ({})", e.getClass().getSimpleName());
+            if (requireBackend) throw new BusinessException("AI50315", failure);
+            fallbacks.add(failure);
+            log.warn("{} ({})", failure, e.getClass().getSimpleName());
             return List.of();
         }
     }

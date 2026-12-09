@@ -308,7 +308,8 @@ class CrossMerchantFulfillmentGroupingTest {
 
         CheckoutService checkout = new CheckoutService(
                 jdbc, mock(CartService.class), mock(ProductSnapshotClient.class), inventory,
-                mock(MarketingClient.class), mock(MemberClient.class), mapper, 900);
+                mock(MarketingClient.class), mock(MemberClient.class), mapper, mock(CheckoutAttributionClient.class),
+                new TradeEventStore(jdbc, mapper), new DataSourceTransactionManager(ds), 900);
         OrderService orderService = new OrderService(
                 jdbc, checkout, inventory, new TradeEventStore(jdbc, mapper), mapper,
                 new DataSourceTransactionManager(ds), mock(MarketingClient.class), mock(MemberClient.class),

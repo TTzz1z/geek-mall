@@ -8,7 +8,7 @@
     "dev:admin": "pnpm --filter @geek-mall/admin-web dev",
     "dev:mobile": "pnpm --filter @geek-mall/mobile-uniapp dev",
     "dev:ops": "pnpm --filter @geek-mall/ops-screen dev",
-    "build": "pnpm -r --if-present build",
+    "build": "pnpm -r --if-present build && pnpm --filter @geek-mall/mobile-uniapp build:mp-weixin",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test --run"
   },

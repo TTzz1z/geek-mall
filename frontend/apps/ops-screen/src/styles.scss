@@ -613,3 +613,20 @@ body {
     font-size: 22px;
   }
 }
+
+:root { --geek-focus-ring: #8cf0d7; }
+.ops { font-variant-numeric: tabular-nums; }
+.ops-top { border-bottom: 1px solid #2a434d; padding-bottom: 14px; }
+.kpi-card strong { letter-spacing: -.035em; }
+.kpi-card, .panel { border-color: #30434c; }
+.risk-list li { column-gap: 12px; }
+@media (min-width: 1760px) {
+  .ops { max-width: 2160px; padding-inline: clamp(36px, 3vw, 80px); }
+  .kpi-card { min-height: 178px; }
+  .kpi-card strong { font-size: clamp(42px, 3.15vw, 70px); }
+  .panel h2 { font-size: 20px; }
+  .chart { min-height: 300px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ops-dot { animation: none !important; }
+}

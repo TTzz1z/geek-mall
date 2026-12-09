@@ -1,5 +1,6 @@
 package com.geekmall.trade;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.geekmall.common.api.BusinessException;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,7 +31,8 @@ class RefundPolicyTest {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:refund_policy_" + UUID.randomUUID() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         jdbc = new JdbcTemplate(source);
-        tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        var manager = new DataSourceTransactionManager(source);
+        tx = new TransactionTemplate(manager);
         jdbc.execute("""
                 CREATE TABLE trade_order(
                     id BIGINT PRIMARY KEY,
@@ -38,9 +40,12 @@ class RefundPolicyTest {
                     status VARCHAR(32),
                     paid_payment_id BIGINT
                 );
+                CREATE TABLE trade_sub_order(id BIGINT PRIMARY KEY);
+                CREATE TABLE trade_invoice_claim(application_no VARCHAR(64),sub_order_id BIGINT,sub_order_no VARCHAR(64));
                 CREATE TABLE trade_order_item(
                     id BIGINT PRIMARY KEY,
                     order_id BIGINT,
+                    sub_order_id BIGINT,
                     quantity INT,
                     aftersale_qty INT,
                     payable_amount DECIMAL(18,2)
@@ -74,9 +79,11 @@ class RefundPolicyTest {
                 );
                 """);
         jdbc.update("INSERT INTO trade_order VALUES(1,'GM-RP-1','COMPLETED',99)");
-        jdbc.update("INSERT INTO trade_order_item VALUES(10,1,3,0,100.00)");
+        jdbc.update("INSERT INTO trade_sub_order VALUES(11)");
+        jdbc.update("INSERT INTO trade_order_item VALUES(10,1,11,3,0,100.00)");
         settlement = mock(SettlementClient.class);
-        service = new RefundService(jdbc, settlement, new TradeTasks(jdbc, 120));
+        var invoices = new TradeOrderSupportService(jdbc, new TradeEventStore(jdbc, new ObjectMapper()));
+        service = new RefundService(jdbc, settlement, new TradeTasks(jdbc, 120), invoices, manager);
     }
 
     @Test

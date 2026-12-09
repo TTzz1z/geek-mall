@@ -2,6 +2,7 @@
 import { reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { userApi } from '../api/user'
+import ServiceChat from '../components/ServiceChat.vue'
 
 const form = reactive({
   category: 'ORDER',
@@ -45,6 +46,7 @@ async function submit() {
       </div>
     </header>
 
+    <ServiceChat />
     <form class="user-form account-form wide" @submit.prevent="submit">
       <label>类目
         <select v-model="form.category">

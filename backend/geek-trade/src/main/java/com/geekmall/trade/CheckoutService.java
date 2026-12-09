@@ -7,13 +7,17 @@ import com.geekmall.common.domain.DistributedId;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -27,10 +31,15 @@ class CheckoutService {
     private final MarketingClient marketing;
     private final MemberClient member;
     private final ObjectMapper mapper;
+    private final CheckoutAttributionClient attributionClient;
+    private final TradeEventStore events;
+    private final TransactionTemplate tx;
     private final long ttlSeconds;
 
     CheckoutService(JdbcTemplate jdbc, CartService cart, ProductSnapshotClient products, InventoryClient inventory,
                     MarketingClient marketing, MemberClient member, ObjectMapper mapper,
+                    CheckoutAttributionClient attributionClient, TradeEventStore events,
+                    PlatformTransactionManager transactionManager,
                     @Value("${geek.checkout-ttl-seconds:900}") long ttlSeconds) {
         this.jdbc = jdbc;
         this.cart = cart;
@@ -39,11 +48,19 @@ class CheckoutService {
         this.marketing = marketing;
         this.member = member;
         this.mapper = mapper;
+        this.attributionClient = attributionClient;
+        this.events = events;
+        this.tx = new TransactionTemplate(transactionManager);
         this.ttlSeconds = ttlSeconds;
     }
 
-    @Transactional
+    @Transactional(propagation = Propagation.NEVER)
     CheckoutPayload preview(long userId, CheckoutController.PreviewRequest request) {
+        return preview(userId, request, null);
+    }
+
+    @Transactional(propagation = Propagation.NEVER)
+    CheckoutPayload preview(long userId, CheckoutController.PreviewRequest request, String analyticsSession) {
         String source = normalizeSource(request.source());
         CheckoutAddress address = resolveAddress(userId, request);
         PreviewSource resolved = "BUY_NOW".equals(source)
@@ -143,32 +160,49 @@ class CheckoutService {
 
         String discountType = promotionLines.isEmpty() ? "NONE" : promotionLines.getFirst().type();
         String discountSourceId = promotionLines.isEmpty() ? "NONE" : promotionLines.getFirst().sourceId();
+        CheckoutAttribution attribution = attributionClient.verify(userId, analyticsSession, request.attribution());
         String token = UUID.randomUUID().toString();
-        Instant expiresAt = Instant.now().plusSeconds(ttlSeconds);
+        Instant createdAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        Instant expiresAt = createdAt.plusSeconds(ttlSeconds);
         CheckoutPayload payload = new CheckoutPayload(token, expiresAt, address, merchandise, totalDiscount, BigDecimal.ZERO, merchandise.subtract(totalDiscount),
                 discountType, discountSourceId, request.userCouponId(), pointsToUse, promotionLines, items, groups, source);
+
+        String json;
+        String hash;
         try {
-            String json = mapper.writeValueAsString(payload);
-            String hash = sha256(mapper.writeValueAsString(request));
-            jdbc.update("INSERT INTO trade_checkout_snapshot(id,checkout_token,user_id,request_hash,snapshot_json,status,expires_at,created_at) VALUES(?,?,?,?,?,'ACTIVE',?,CURRENT_TIMESTAMP)",
-                    DistributedId.next(), token, userId, hash, json, java.sql.Timestamp.from(expiresAt));
-            return payload;
+            json = mapper.writeValueAsString(payload);
+            hash = sha256(mapper.writeValueAsString(request));
         } catch (JsonProcessingException e) {
             throw new IllegalStateException(e);
         }
+        Map<String, Object> eventPayload = attribution.eventPayload();
+        eventPayload.put("checkoutSource", source);
+        var event = events.prepare("CHECKOUT", attribution.previewId(), "trade.checkout.previewed.v1", eventPayload);
+        tx.executeWithoutResult(status -> {
+            jdbc.update("""
+                    INSERT INTO trade_checkout_snapshot(id,checkout_token,user_id,request_hash,snapshot_json,status,
+                        expires_at,created_at,preview_id,actor_key,session_key,ai_turn_id,exposure_id)
+                    VALUES(?,?,?,?,?,'ACTIVE',?,?,?,?,?,?,?)
+                    """, DistributedId.next(), token, userId, hash, json, java.sql.Timestamp.from(expiresAt),
+                    java.sql.Timestamp.from(createdAt), attribution.previewId(), attribution.actorKey(),
+                    attribution.sessionKey(), attribution.aiTurnId(), attribution.exposureId());
+            events.append(event);
+        });
+        return payload;
     }
 
     private PreviewSource loadCartSource(long userId, List<Long> cartItemIds) {
-        List<Map<String, Object>> cartRows = cart.selectedRows(userId, cartItemIds);
-        if (cartRows.isEmpty()) throw new BusinessException("TR40003", "请选择需要结算的商品");
-        List<Long> skuIds = cartRows.stream().map(r -> number(r.get("sku_id"))).toList();
-        Map<Long, SkuSnapshot> skus = products.snapshots(skuIds).stream().collect(Collectors.toMap(SkuSnapshot::skuId, Function.identity()));
-        List<Map<String, Object>> availabilityRequest = cartRows.stream()
-                .map(r -> Map.<String, Object>of("merchantId", number(r.get("merchant_id")), "skuId", number(r.get("sku_id")), "quantity", integer(r.get("quantity")))).toList();
-        Map<Long, StockAvailability> stock = inventory.availability(availabilityRequest).stream().collect(Collectors.toMap(StockAvailability::skuId, Function.identity()));
-        List<CheckoutLineInput> lines = cartRows.stream()
-                .map(r -> new CheckoutLineInput(number(r.get("id")), number(r.get("sku_id")), integer(r.get("quantity"))))
+        List<CheckoutLineInput> lines = cart.selectedRows(userId, cartItemIds).stream()
+                .map(r -> new CheckoutLineInput(number(r.get("id")), number(r.get("sku_id")),
+                        number(r.get("merchant_id")), integer(r.get("quantity"))))
                 .toList();
+        if (lines.isEmpty()) throw new BusinessException("TR40003", "请选择需要结算的商品");
+        List<Long> skuIds = lines.stream().map(CheckoutLineInput::skuId).toList();
+        Map<Long, SkuSnapshot> skus = products.snapshots(skuIds).stream().collect(Collectors.toMap(SkuSnapshot::skuId, Function.identity()));
+        List<Map<String, Object>> availabilityRequest = lines.stream()
+                .map(line -> Map.<String, Object>of("merchantId", line.merchantId(),
+                        "skuId", line.skuId(), "quantity", line.quantity())).toList();
+        Map<Long, StockAvailability> stock = inventory.availability(availabilityRequest).stream().collect(Collectors.toMap(StockAvailability::skuId, Function.identity()));
         return new PreviewSource(lines, skus, stock);
     }
 
@@ -197,7 +231,7 @@ class CheckoutService {
             SkuSnapshot sku = skus.get(entry.getKey());
             requireSaleable(sku);
             availabilityRequest.add(Map.of("merchantId", sku.merchantId(), "skuId", sku.skuId(), "quantity", entry.getValue()));
-            lines.add(new CheckoutLineInput(0L, entry.getKey(), entry.getValue()));
+            lines.add(new CheckoutLineInput(0L, entry.getKey(), sku.merchantId(), entry.getValue()));
         }
         Map<Long, StockAvailability> stock = inventory.availability(availabilityRequest).stream().collect(Collectors.toMap(StockAvailability::skuId, Function.identity()));
         return new PreviewSource(lines, skus, stock);
@@ -231,7 +265,7 @@ class CheckoutService {
         return v == null ? "" : String.valueOf(v);
     }
 
-    private record CheckoutLineInput(long cartItemId, long skuId, int quantity) {}
+    private record CheckoutLineInput(long cartItemId, long skuId, long merchantId, int quantity) {}
     private record PreviewSource(List<CheckoutLineInput> lines, Map<Long, SkuSnapshot> skus, Map<Long, StockAvailability> stock) {}
 
     CheckoutPayload confirm(long userId, String token) {

@@ -3,6 +3,7 @@ package com.geekmall.ai;
 import com.geekmall.common.api.ApiResponse;
 import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.security.AuthPrincipal;
+import com.geekmall.common.security.InternalServiceAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -30,10 +31,13 @@ class AiController {
     private final PlanCache planCache;
     private final PlannerConcurrencyGuard plannerConcurrencyGuard;
     private final String internalKey;
+    private final InternalServiceAccess.Verifier attributionVerifier;
+    private final TurnAttribution attribution;
+    private final ModelBudgetProxy modelBudget;
 
     AiController(OrchestratorService orchestrator, AiEvalService evalService,
                  KnowledgeIngestService ingestService, RetrievalEvaluation retrievalEvaluation, JdbcTemplate jdbc,
-                 PlanCache planCache, PlannerConcurrencyGuard plannerConcurrencyGuard,
+                 PlanCache planCache, PlannerConcurrencyGuard plannerConcurrencyGuard, TurnAttribution attribution, ModelBudgetProxy modelBudget,
                  @Value("${geek.internal-key}") String internalKey) {
         this.orchestrator = orchestrator;
         this.evalService = evalService;
@@ -43,6 +47,9 @@ class AiController {
         this.planCache = planCache;
         this.plannerConcurrencyGuard = plannerConcurrencyGuard;
         this.internalKey = internalKey;
+        this.attributionVerifier = InternalServiceAccess.verifier(internalKey);
+        this.attribution = attribution;
+        this.modelBudget = modelBudget;
     }
 
     @PostMapping("/ai/conversations")
@@ -70,7 +77,7 @@ class AiController {
                                              @AuthenticationPrincipal AuthPrincipal p,
                                              HttpServletRequest r) {
         String auth = r.getHeader("Authorization");
-        return ok(orchestrator.postMessage(conversationNo, body.message(), body.scene(), p, auth, body.requestId()), r);
+        return ok(orchestrator.postMessage(conversationNo, body.message(), body.scene(), p, auth, body.requestId(), r.getHeader("X-Analytics-Session-Id")), r);
     }
 
     @GetMapping(value = "/ai/conversations/{conversationNo}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -82,7 +89,8 @@ class AiController {
                       @AuthenticationPrincipal AuthPrincipal p,
                       HttpServletRequest r, HttpServletResponse response) {
         streamHeaders(response);
-        return orchestrator.streamMessage(conversationNo, message, scene, p, r.getHeader("Authorization"), requestId);
+        return orchestrator.streamMessage(conversationNo, message, scene, p, r.getHeader("Authorization"), requestId,
+                r.getHeader("X-Analytics-Session-Id"));
     }
 
     @PostMapping(value = "/ai/conversations/{conversationNo}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -90,7 +98,8 @@ class AiController {
     SseEmitter streamPost(@PathVariable String conversationNo, @Valid @RequestBody MessageBody body,
                           @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r, HttpServletResponse response) {
         streamHeaders(response);
-        return orchestrator.streamMessage(conversationNo, body.message(), body.scene(), p, r.getHeader("Authorization"), body.requestId());
+        return orchestrator.streamMessage(conversationNo, body.message(), body.scene(), p, r.getHeader("Authorization"), body.requestId(),
+                r.getHeader("X-Analytics-Session-Id"));
     }
 
     private static void streamHeaders(HttpServletResponse response) {
@@ -220,6 +229,22 @@ class AiController {
         return ok(ingestService.ingest(new KnowledgeIngestService.IngestRequest(
                 body.kbCode(), body.sourceType(), body.sourceId(), body.title(),
                 body.mimeType(), body.fileUrl(), body.content())), r);
+    }
+
+    @GetMapping("/internal/ai/turns/{turnId}/attribution")
+    ApiResponse<Map<String, Object>> attribution(@PathVariable String turnId,
+            @RequestHeader(value = "X-Internal-Key", required = false) String key,
+            @RequestParam(required = false) String actorKey, @RequestParam(required = false) String sessionKey,
+            HttpServletRequest request) {
+        attributionVerifier.require(key);
+        return ok(attribution.find(turnId, actorKey, sessionKey), request);
+    }
+
+    @GetMapping("/internal/ai/evaluation/model-budget")
+    ApiResponse<Map<String, Object>> modelBudget(
+            @RequestHeader(value = "X-Internal-Key", required = false) String key, HttpServletRequest request) {
+        attributionVerifier.require(key);
+        return ok(modelBudget.usage(), request);
     }
 
     @PostMapping("/internal/ai/knowledge/product-sync")

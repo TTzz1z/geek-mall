@@ -4,7 +4,12 @@ Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: vi.fn(), confi
 
 import AiShoppingView from './AiShoppingView.vue'
 
-vi.mock('../api', () => ({ mallApi: { request: vi.fn(async (path: string) => path.endsWith('/conversations') ? { conversationNo: 'C1' } : {}) } }))
+const { recordAttribution } = vi.hoisted(() => ({ recordAttribution: vi.fn() }))
+vi.mock('../api', () => ({
+  mallApi: { request: vi.fn(async (path: string) => path.endsWith('/conversations') ? { conversationNo: 'C1' } : {}) },
+  analyticsSessionId: () => 'fixture-analytics-session',
+  recordAttribution
+}))
 
 function stream(events: string) {
   return new Response(new ReadableStream({ start(controller) {
@@ -36,13 +41,19 @@ describe('AI stream completion', () => {
     wrapper.unmount()
   })
 
-  it('accepts completion before a late transport failure', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(stream('event: message.complete\ndata: {"content":"已完成"}\n\n')))
+  it('forwards analytics on the stream and records a completed authenticated turn', async () => {
+    vi.stubGlobal('localStorage', { getItem: vi.fn(() => 'buyer-token') })
+    const fetch = vi.fn().mockResolvedValue(stream(
+      'event: turn.accepted\ndata: {"turnId":"T-42"}\n\nevent: message.complete\ndata: {"content":"已完成"}\n\n'
+    ))
+    vi.stubGlobal('fetch', fetch)
     const wrapper = mount(AiShoppingView, { global: { stubs: { RouterLink: true } } })
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('已完成')
     expect(wrapper.text()).not.toContain('回答未完成')
+    expect(fetch.mock.calls[0][1].headers['X-Analytics-Session-Id']).toBe('fixture-analytics-session')
+    expect(recordAttribution).toHaveBeenCalledWith('fixture-analytics-session', { aiTurnId: 'T-42' })
     wrapper.unmount()
   })
 })

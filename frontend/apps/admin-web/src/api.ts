@@ -23,6 +23,24 @@ export class AdminApiClient {
   ) {}
 
   async request<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+    const response = await this.response(path, init, retry)
+    const envelope = (await response.json()) as ApiResponse<T>
+    if (!response.ok || envelope.code !== '0') {
+      throw new Error(envelope.message || `请求失败 (${response.status})`)
+    }
+    return envelope.data
+  }
+
+  async download(path: string): Promise<Blob> {
+    const response = await this.response(path)
+    if (!response.ok) {
+      const envelope = await response.json().catch(() => null) as ApiResponse<unknown> | null
+      throw new Error(envelope?.message || `导出失败 (${response.status})`)
+    }
+    return response.blob()
+  }
+
+  private async response(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
     const session = useSessionStore()
     const headers = new Headers(init.headers)
     if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
@@ -30,6 +48,7 @@ export class AdminApiClient {
     }
     headers.set('X-Request-Id', nextRequestId())
     headers.set('X-Client-Type', 'WEB')
+    headers.set('X-Analytics-Session-Id', session.analyticsSessionId())
 
     const accessToken = session.getAccessToken()
     if (accessToken) {
@@ -49,14 +68,9 @@ export class AdminApiClient {
 
     if (response.status === 401 && retry && (session.getRefreshToken() || readCsrfCookie())) {
       await this.refreshOnce()
-      return this.request<T>(path, init, false)
+      return this.response(path, init, false)
     }
-
-    const envelope = (await response.json()) as ApiResponse<T>
-    if (!response.ok || envelope.code !== '0') {
-      throw new Error(envelope.message || `请求失败 (${response.status})`)
-    }
-    return envelope.data
+    return response
   }
 
   private refreshOnce(): Promise<TokenPair> {
@@ -67,7 +81,8 @@ export class AdminApiClient {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'X-Request-Id': nextRequestId(),
-        'X-Client-Type': 'WEB'
+        'X-Client-Type': 'WEB',
+        'X-Analytics-Session-Id': session.analyticsSessionId()
       }
       if (!refreshToken && csrf) {
         headers['X-CSRF-Token'] = csrf

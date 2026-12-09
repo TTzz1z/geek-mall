@@ -152,7 +152,7 @@ public class PlanValidator {
 
         // When category is known, force catalog-friendly keyword. Chinese tokens like「手机」
         // miss English titles (Nova Phone…) in ES and yield empty hits.
-        if (categoryId != null) {
+        if (categoryId != null && !(FieldEvidenceGrounder.isLivePricingQuery(message) && args.get("keyword") != null)) {
             args.put("keyword", softKeyword(categoryId, message));
         } else if (args.get("keyword") == null || String.valueOf(args.get("keyword")).isBlank()) {
             args.put("keyword", softKeyword(null, message));

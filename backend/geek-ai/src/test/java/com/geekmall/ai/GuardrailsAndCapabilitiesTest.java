@@ -27,7 +27,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-class GuardrailsAndCapabilitiesTest {
+public class GuardrailsAndCapabilitiesTest {
     private static final AuthPrincipal SHOPPER = new AuthPrincipal(4, "shopper", "USER", null, null, Set.of("USER"), Set.of());
 
     @Test
@@ -241,7 +241,11 @@ class GuardrailsAndCapabilitiesTest {
                 .executeApprovedDraft(org.mockito.ArgumentMatchers.eq("cancel_paid_order_draft"), any(), org.mockito.ArgumentMatchers.eq(4L), anyLong());
     }
 
-    private Env setupOrchestrator(String serviceBaseUrl, String llmUrl) {
+    static Env setupOrchestrator(String serviceBaseUrl, String llmUrl) {
+        return setupOrchestrator(serviceBaseUrl, llmUrl, "");
+    }
+
+    static Env setupOrchestrator(String serviceBaseUrl, String llmUrl, String analyticsSecret) {
         var ds = new JdbcDataSource();
         ds.setURL("jdbc:h2:mem:guardrails_" + UUID.randomUUID() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         var jdbc = new JdbcTemplate(ds);
@@ -262,13 +266,17 @@ class GuardrailsAndCapabilitiesTest {
                 CREATE TABLE knowledge_citation(id BIGINT PRIMARY KEY,message_id BIGINT,document_id BIGINT,chunk_id BIGINT,score DOUBLE);
                 CREATE TABLE ai_turn(id VARCHAR(36) PRIMARY KEY,conversation_id BIGINT,user_id BIGINT,request_id VARCHAR(100),
                   request_digest CHAR(64),status VARCHAR(20),user_message_id BIGINT,assistant_message_id BIGINT,context_json VARCHAR(8000),
-                  plan_json VARCHAR(8000),result_json VARCHAR(8000),created_at TIMESTAMP,updated_at TIMESTAMP);
+                  plan_json VARCHAR(8000),result_json VARCHAR(8000),created_at TIMESTAMP,updated_at TIMESTAMP,
+                  analytics_session_key CHAR(36),
+                  UNIQUE(user_id,conversation_id,request_id));
+                CREATE TABLE ai_turn_outbox(id BIGINT PRIMARY KEY,event_id VARCHAR(64) UNIQUE,aggregate_id VARCHAR(64),
+                  event_type VARCHAR(128),payload_json VARCHAR(4000),UNIQUE(aggregate_id,event_type));
                 CREATE TABLE ai_turn_step(turn_id VARCHAR(36),step_no INT,tool_call_id BIGINT,arguments_json VARCHAR(4000),
                   result_json VARCHAR(8000),PRIMARY KEY(turn_id,step_no));
-                CREATE ALIAS IF NOT EXISTS GET_LOCK AS 'int getLock(String k, int t) { return 1; }';
-                CREATE ALIAS IF NOT EXISTS RELEASE_LOCK AS 'int releaseLock(String k) { return 1; }';
-                CREATE ALIAS IF NOT EXISTS IS_USED_LOCK AS 'long isUsedLock(String k) { return 1L; }';
-                CREATE ALIAS IF NOT EXISTS CONNECTION_ID AS 'long connectionId() { return 1L; }';
+                CREATE ALIAS IF NOT EXISTS GET_LOCK FOR "com.geekmall.ai.GuardrailsAndCapabilitiesTest.getLock";
+                CREATE ALIAS IF NOT EXISTS RELEASE_LOCK FOR "com.geekmall.ai.GuardrailsAndCapabilitiesTest.releaseLock";
+                CREATE ALIAS IF NOT EXISTS IS_USED_LOCK FOR "com.geekmall.ai.GuardrailsAndCapabilitiesTest.isUsedLock";
+                CREATE ALIAS IF NOT EXISTS CONNECTION_ID FOR "com.geekmall.ai.GuardrailsAndCapabilitiesTest.connectionId";
                 """);
         var mapper = new ObjectMapper();
         var telemetry = new AiTurnTelemetry(ObservationRegistry.NOOP, new SimpleMeterRegistry());
@@ -279,11 +287,21 @@ class GuardrailsAndCapabilitiesTest {
         var approvals = new ToolApprovalService(jdbc, mapper, tools, new DataSourceTransactionManager(ds));
         var planner = new PlannerGateway(modelGateway, mapper, new PlanCache(false, 60000),
                 new PlannerConcurrencyGuard(2, 50), false, 2000);
-        var turns = new TurnStore(jdbc, mapper);
+        var attribution = new TurnAttribution(jdbc, mapper, mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class), analyticsSecret);
+        var turns = new TurnStore(jdbc, mapper, attribution);
         var orchestrator = new OrchestratorService(jdbc, mapper, modelGateway, rag, tools, approvals,
                 planner, new PlanValidator(5), new ContextPacker(jdbc, mapper), telemetry, turns, true, 5, 2, 4);
-        return new Env(jdbc, rag, orchestrator, approvals);
+        return new Env(jdbc, rag, orchestrator, approvals, turns, attribution);
     }
 
-    private record Env(JdbcTemplate jdbc, HybridRagService rag, OrchestratorService orchestrator, ToolApprovalService approvals) {}
+    public static int getLock(String k, int t) { return 1; }
+
+    public static int releaseLock(String k) { return 1; }
+
+    public static long isUsedLock(String k) { return 1; }
+
+    public static long connectionId() { return 1; }
+
+    record Env(JdbcTemplate jdbc, HybridRagService rag, OrchestratorService orchestrator,
+               ToolApprovalService approvals, TurnStore turns, TurnAttribution attribution) {}
 }

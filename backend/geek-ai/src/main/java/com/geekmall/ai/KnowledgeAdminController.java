@@ -20,6 +20,11 @@ class KnowledgeAdminController {
         return ApiResponse.success(rag.indexStatus(), String.valueOf(request.getAttribute("requestId")));
     }
 
+    @GetMapping("/index/embedding-probe")
+    ApiResponse<Map<String, Object>> embeddingProbe(HttpServletRequest request) {
+        return ApiResponse.success(rag.benchmarkEmbedding(), String.valueOf(request.getAttribute("requestId")));
+    }
+
     @PostMapping("/index/rebuild")
     ApiResponse<Map<String, Object>> rebuild(HttpServletRequest request) {
         return ApiResponse.success(rag.rebuildIndex(), String.valueOf(request.getAttribute("requestId")));

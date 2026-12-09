@@ -2,6 +2,7 @@ package com.geekmall.member;
 
 import com.geekmall.common.api.ApiResponse;
 import com.geekmall.common.api.BusinessException;
+import com.geekmall.common.security.InternalServiceAccess;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
@@ -12,11 +13,11 @@ import java.util.Map;
 @RequestMapping("/api/v1/internal/member/addresses")
 class AddressInternalController {
     private final JdbcTemplate jdbc;
-    private final String internalKey;
+    private final InternalServiceAccess.Verifier internalAccess;
 
     AddressInternalController(JdbcTemplate jdbc, @Value("${geek.internal-key}") String internalKey) {
         this.jdbc = jdbc;
-        this.internalKey = internalKey;
+        this.internalAccess = InternalServiceAccess.verifier(internalKey);
     }
 
     @GetMapping("/{id}")
@@ -32,6 +33,6 @@ class AddressInternalController {
     }
 
     private void require(String key) {
-        if (!internalKey.equals(key)) throw new BusinessException("AU40304", "内部服务凭证无效");
+        internalAccess.require(key);
     }
 }

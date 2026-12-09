@@ -40,11 +40,11 @@ spring:
         - id: service-center
           uri: ${SERVICE_CENTER_URI:http://localhost:9009}
           predicates:
-            - Path=/api/v1/service/**,/api/v1/messages/**,/api/v1/user/messages,/api/v1/admin/service/**,/ws/service/**
+            - Path=/api/v1/service/**,/api/v1/messages/**,/api/v1/user/messages,/api/v1/admin/service/**
         - id: settlement
           uri: ${SETTLEMENT_SERVICE_URI:http://localhost:9010}
           predicates:
-            - Path=/api/v1/merchant/settlements/**,/api/v1/merchant/withdrawals/**,/api/v1/merchant/deposit,/api/v1/merchant/analytics/**,/api/v1/user/invoices/**,/api/v1/admin/withdrawals/**,/api/v1/admin/settlements/**,/api/v1/admin/analytics/**
+            - Path=/api/v1/merchant/settlements/**,/api/v1/merchant/withdrawals/**,/api/v1/merchant/deposit,/api/v1/merchant/analytics/**,/api/v1/user/invoices/**,/api/v1/admin/invoices,/api/v1/admin/withdrawals/**,/api/v1/admin/settlements/**,/api/v1/admin/analytics/**
         - id: ai
           uri: ${AI_SERVICE_URI:http://localhost:9011}
           predicates:
@@ -75,6 +75,8 @@ spring:
       port: ${REDIS_PORT:6379}
 
 geek:
+  service-chat:
+    ws-uri: ${SERVICE_CENTER_WS_URI:ws://service-center:9009}
   auth:
     jwt-secret: ${JWT_SECRET:CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
     issuer: geek-mall
@@ -90,5 +92,8 @@ management:
         enabled: true
 
 logging:
+  level:
+    org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClient: "OFF"
   pattern:
-    console: '{"timestamp":"%d{yyyy-MM-dd''T''HH:mm:ss.SSSXXX}","level":"%p","service":"geek-gateway","logger":"%logger{36}","message":"%replace(%msg){''[\r\n]'','' ''}"}%n'
+    console: >-
+      {"timestamp":"%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX}","level":"%p","service":"geek-gateway","logger":"%logger{36}","message":"%replace(%replace(%msg){'/ws/service/chat\?[^\s"]*','/ws/service/chat'}){'[\r\n]',' '}"}%n%replace(%ex){'/ws/service/chat\?[^\s"]*','/ws/service/chat'}

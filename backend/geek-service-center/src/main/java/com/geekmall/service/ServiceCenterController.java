@@ -12,6 +12,10 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
@@ -47,19 +51,29 @@ class ServiceCenterController {
     private final ServiceSlaService slaService;
     private final OrderAftersaleLookupClient lookupClient;
     private final String internalKey;
+    private final ChatAccess chatAccess;
+    private final ChatFanout chatFanout;
 
     @Autowired
     ServiceCenterController(JdbcTemplate jdbc, ObjectMapper mapper,
                             PlatformTransactionManager txManager,
                             ServiceSlaService slaService,
                             OrderAftersaleLookupClient lookupClient,
-                            @Value("${geek.internal-key}") String internalKey) {
+                            @Value("${geek.internal-key}") String internalKey, ChatAccess chatAccess,
+                            ChatFanout chatFanout) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.tx = new TransactionTemplate(txManager);
         this.slaService = slaService;
         this.lookupClient = lookupClient;
         this.internalKey = internalKey;
+        this.chatAccess = chatAccess;
+        this.chatFanout = chatFanout;
+    }
+
+    ServiceCenterController(JdbcTemplate jdbc, ObjectMapper mapper, PlatformTransactionManager txManager,
+                            ServiceSlaService slaService, OrderAftersaleLookupClient lookupClient, String internalKey) {
+        this(jdbc, mapper, txManager, slaService, lookupClient, internalKey, new ChatAccess(jdbc), null);
     }
 
     ServiceCenterController(JdbcTemplate jdbc, ObjectMapper mapper, String internalKey) {
@@ -76,6 +90,7 @@ class ServiceCenterController {
                                                  @RequestHeader(value = "X-Idempotency-Key", required = false) String idempHeader,
                                                  @AuthenticationPrincipal AuthPrincipal p,
                                                  HttpServletRequest r) {
+        if (!ChatAccess.customer(p)) throw new BusinessException("SC40301", "无权创建会话");
         String idempKey = firstNonBlank(idempHeader, body == null ? null : body.idempotencyKey());
         String no = tx.execute(status -> {
             if (idempKey != null) {
@@ -127,13 +142,13 @@ class ServiceCenterController {
                 throw e;
             }
             if (agentId != null) {
-                appendMessage(id, "SYSTEM", 0, "TEXT", "客服已接入，会话编号 " + sessionNo);
+                appendMessage(id, sessionNo, "SYSTEM", 0, "TEXT", "客服已接入，会话编号 " + sessionNo);
             } else {
-                appendMessage(id, "SYSTEM", 0, "TEXT", "当前坐席忙，已进入排队队列，第 " + queue + " 位");
+                appendMessage(id, sessionNo, "SYSTEM", 0, "TEXT", "当前坐席忙，已进入排队队列，第 " + queue + " 位");
             }
             return sessionNo;
         });
-        return ok(sessionDetail(no, p.userId(), false), r);
+        return ok(sessionDetail(chatAccess.session(no, false)), r);
     }
 
     @GetMapping("/service/sessions/{sessionNo}")
@@ -141,58 +156,93 @@ class ServiceCenterController {
     ApiResponse<Map<String, Object>> session(@PathVariable String sessionNo,
                                              @AuthenticationPrincipal AuthPrincipal p,
                                              HttpServletRequest r) {
-        boolean staff = isStaff(p);
-        return ok(sessionDetail(sessionNo, p.userId(), staff), r);
+        Map<String, Object> session = chatAccess.session(sessionNo, false);
+        chatAccess.require(session, p);
+        return ok(sessionDetail(session), r);
     }
 
     @GetMapping("/service/sessions/{sessionNo}/messages")
     @PreAuthorize("hasAnyRole('USER','SYSTEM_ADMIN','CS_AGENT')")
-    ApiResponse<List<Map<String, Object>>> messages(@PathVariable String sessionNo,
-                                                    @AuthenticationPrincipal AuthPrincipal p,
-                                                    HttpServletRequest r) {
-        Map<String, Object> session = loadSession(sessionNo);
-        boolean staff = isStaff(p);
-        if (!staff && !Objects.equals(((Number) session.get("user_id")).longValue(), p.userId())) {
-            throw new BusinessException("SC40301", "无权查看该会话");
-        }
-        long sid = ((Number) session.get("id")).longValue();
-        return ok(jdbc.query("""
-                SELECT sender_type, sender_id, content_type, content, sent_at
-                FROM service_message WHERE session_id=? ORDER BY sent_at, id
-                """, (rs, i) -> {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("senderType", rs.getString("sender_type"));
-            m.put("senderId", rs.getLong("sender_id"));
-            m.put("contentType", rs.getString("content_type"));
-            m.put("content", rs.getString("content"));
-            m.put("sentAt", rs.getTimestamp("sent_at"));
-            return m;
-        }, sid), r);
+    ApiResponse<List<ChatEvent.Message>> messages(@PathVariable String sessionNo,
+                                                   @RequestParam(required = false) Long afterMessageId,
+                                                   @AuthenticationPrincipal AuthPrincipal p,
+                                                   HttpServletRequest r) {
+        return ok(tx.execute(status -> {
+            Map<String, Object> session = chatAccess.session(sessionNo, true);
+            chatAccess.require(session, p);
+            if (ChatAccess.admin(p)) chatAccess.audit("CHAT_HISTORY", p, sessionNo, null, r.getAttribute("requestId"));
+            Object sid = session.get("id");
+            long cursor = 0;
+            if (afterMessageId != null) {
+                var positions = jdbc.queryForList("SELECT message_seq FROM service_message WHERE session_id=? AND id=?",
+                        Long.class, sid, afterMessageId);
+                if (positions.isEmpty()) throw new BusinessException("SC40004", "无效的消息游标");
+                cursor = positions.getFirst();
+            }
+            return jdbc.query("""
+                    SELECT id, sender_type, sender_id, content_type, content, sent_at
+                    FROM service_message WHERE session_id=? AND message_seq>? ORDER BY message_seq
+                    """, (rs, i) -> new ChatEvent.Message(rs.getString("id"), rs.getString("sender_type"),
+                    rs.getLong("sender_id"), rs.getString("content_type"), rs.getString("content"),
+                    rs.getTimestamp("sent_at").toInstant()), sid, cursor);
+        }), r);
     }
 
     @PostMapping("/service/sessions/{sessionNo}/messages")
     @PreAuthorize("hasAnyRole('USER','SYSTEM_ADMIN','CS_AGENT')")
     ApiResponse<Map<String, Object>> send(@PathVariable String sessionNo,
-                                          @Valid @RequestBody ChatBody body,
-                                          @AuthenticationPrincipal AuthPrincipal p,
-                                          HttpServletRequest r) {
-        boolean staff = isStaff(p);
-        String nextStatus = tx.execute(status -> {
-            Map<String, Object> session = loadSessionForUpdate(sessionNo);
-            long userId = ((Number) session.get("user_id")).longValue();
-            if (!staff && userId != p.userId()) {
-                throw new BusinessException("SC40301", "无权发送消息");
-            }
+                                         @Valid @RequestBody ChatBody body,
+                                         @RequestHeader(value = "X-Idempotency-Key", required = false) String key,
+                                         @AuthenticationPrincipal AuthPrincipal p,
+                                         HttpServletRequest r) {
+        if (key != null && (key.isBlank() || key.length() > 128)) {
+            throw new BusinessException("SC40004", "无效的幂等键");
+        }
+        String keyDigest = key == null ? null : digest(key);
+        return ok(tx.execute(status -> {
+            Map<String, Object> session = chatAccess.session(sessionNo, true);
+            chatAccess.require(session, p);
             String current = String.valueOf(session.get("status"));
             ServiceStateMachine.requireSessionOpenForChat(current);
-            String senderType = staff ? "AGENT" : "USER";
-            appendMessage(((Number) session.get("id")).longValue(), senderType, p.userId(), "TEXT", body.content());
-            String updatedStatus = "ASSIGNED".equals(current) ? "ACTIVE" : current;
-            jdbc.update("UPDATE service_session SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    updatedStatus, session.get("id"));
-            return updatedStatus;
-        });
-        return ok(Map.of("sessionNo", sessionNo, "status", "SENT", "sessionStatus", nextStatus), r);
+            long sid = ((Number) session.get("id")).longValue();
+            String senderType = ChatAccess.customer(p) ? "USER" : "AGENT";
+            if (keyDigest != null) {
+                var replay = jdbc.queryForList("""
+                        SELECT m.id, m.content, r.session_status FROM service_message_request r
+                        JOIN service_message m ON m.id=r.message_id
+                        WHERE r.session_id=? AND r.sender_type=? AND r.sender_id=? AND r.key_digest=?
+                        """, sid, senderType, p.userId(), keyDigest);
+                if (!replay.isEmpty()) {
+                    var original = replay.getFirst();
+                    if (!body.content().equals(original.get("content"))) {
+                        throw new BusinessException("SC40905", "幂等键已用于不同的消息");
+                    }
+                    return sent(sessionNo, String.valueOf(original.get("id")), String.valueOf(original.get("session_status")));
+                }
+            }
+            String messageId = appendMessage(sid, sessionNo, senderType, p.userId(), "TEXT", body.content());
+            String next = "ASSIGNED".equals(current) ? "ACTIVE" : current;
+            jdbc.update("UPDATE service_session SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", next, sid);
+            if (keyDigest != null) {
+                jdbc.update("""
+                        INSERT INTO service_message_request(session_id,sender_type,sender_id,key_digest,message_id,session_status)
+                        VALUES(?,?,?,?,?,?)
+                        """, sid, senderType, p.userId(), keyDigest, Long.parseLong(messageId), next);
+            }
+            return sent(sessionNo, messageId, next);
+        }), r);
+    }
+
+    private static Map<String, Object> sent(String sessionNo, String id, String status) {
+        return Map.of("sessionNo", sessionNo, "status", "SENT", "sessionStatus", status, "messageId", id);
+    }
+
+    private static String digest(String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @PostMapping({"/service/sessions/{sessionNo}/assign", "/admin/service/sessions/{sessionNo}/assign"})
@@ -205,21 +255,37 @@ class ServiceCenterController {
                                                    HttpServletRequest r) {
         String key = firstNonBlank(idempHeader, idempotencyKey);
         tx.executeWithoutResult(status -> {
-            Map<String, Object> session = loadSessionForUpdate(sessionNo);
+            Map<String, Object> session = chatAccess.session(sessionNo, true);
+            Long oldAgentId = asLong(session.get("agent_id"));
+            long skillId = ((Number) session.get("skill_group_id")).longValue();
+            if (!ChatAccess.admin(p)) {
+                if (oldAgentId != null) {
+                    chatAccess.require(session, p);
+                } else {
+                    if (!ChatAccess.agent(p) || !"QUEUED".equals(session.get("status"))) {
+                        throw new BusinessException("SC40301", "无权认领该会话");
+                    }
+                    Long ownAgent = jdbc.queryForList(
+                            "SELECT id FROM service_agent WHERE user_id=? AND skill_group_id=?", Long.class,
+                            p.userId(), skillId).stream().findFirst().orElse(null);
+                    if (ownAgent == null || (agentId != null && !ownAgent.equals(agentId))) {
+                        throw new BusinessException("SC40301", "只能认领本技能组会话");
+                    }
+                    claimLockedSession(session, sessionNo, ownAgent, skillId, p.userId(), key);
+                    return;
+                }
+            }
             if (hasIdempotencyRecord("SESSION", sessionNo, "ASSIGN", key)) {
                 return;
             }
             String current = String.valueOf(session.get("status"));
             ServiceStateMachine.requireSessionTransferable(current);
-            Long oldAgentId = asLong(session.get("agent_id"));
-            long skillId = ((Number) session.get("skill_group_id")).longValue();
-
             if (oldAgentId != null && ("ASSIGNED".equals(current) || "ACTIVE".equals(current))) {
                 if (agentId == null || Objects.equals(oldAgentId, agentId)) {
                     recordIdempotency("SESSION", sessionNo, "ASSIGN", key, current);
                     return;
                 }
-                transferLockedSession(session, sessionNo, oldAgentId, agentId, p.userId());
+                transferLockedSession(session, sessionNo, oldAgentId, agentId, p);
                 recordIdempotency("SESSION", sessionNo, "ASSIGN", key, "ASSIGNED");
                 return;
             }
@@ -233,10 +299,10 @@ class ServiceCenterController {
                     SET agent_id=?, status='ASSIGNED', queue_position=0, assigned_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
                     WHERE id=?
                     """, targetId, session.get("id"));
-            appendMessage(((Number) session.get("id")).longValue(), "SYSTEM", p.userId(), "TEXT", "会话已分配至坐席 " + targetId);
+            appendMessage(((Number) session.get("id")).longValue(), sessionNo, "SYSTEM", p.userId(), "TEXT", "会话已分配至坐席 " + targetId);
             recordIdempotency("SESSION", sessionNo, "ASSIGN", key, "ASSIGNED");
         });
-        return ok(sessionDetail(sessionNo, 0, true), r);
+        return ok(sessionDetail(chatAccess.session(sessionNo, false)), r);
     }
 
     @PostMapping("/service/sessions/{sessionNo}/transfer")
@@ -249,7 +315,8 @@ class ServiceCenterController {
                                               HttpServletRequest r) {
         String key = firstNonBlank(idempHeader, idempotencyKey);
         tx.executeWithoutResult(status -> {
-            Map<String, Object> session = loadSessionForUpdate(sessionNo);
+            Map<String, Object> session = chatAccess.session(sessionNo, true);
+            chatAccess.require(session, p);
             if (hasIdempotencyRecord("SESSION", sessionNo, "TRANSFER", key)) {
                 return;
             }
@@ -260,10 +327,10 @@ class ServiceCenterController {
                 recordIdempotency("SESSION", sessionNo, "TRANSFER", key, current);
                 return;
             }
-            transferLockedSession(session, sessionNo, oldAgentId, targetAgentId, p.userId());
+            transferLockedSession(session, sessionNo, oldAgentId, targetAgentId, p);
             recordIdempotency("SESSION", sessionNo, "TRANSFER", key, "ASSIGNED");
         });
-        return ok(sessionDetail(sessionNo, 0, true), r);
+        return ok(sessionDetail(chatAccess.session(sessionNo, false)), r);
     }
 
     @PostMapping({"/service/sessions/{sessionNo}/close", "/admin/service/sessions/{sessionNo}/close"})
@@ -273,13 +340,10 @@ class ServiceCenterController {
                                            @RequestHeader(value = "X-Idempotency-Key", required = false) String idempHeader,
                                            @AuthenticationPrincipal AuthPrincipal p,
                                            HttpServletRequest r) {
-        boolean staff = isStaff(p);
         String key = firstNonBlank(idempHeader, idempotencyKey);
         tx.executeWithoutResult(status -> {
-            Map<String, Object> session = loadSessionForUpdate(sessionNo);
-            if (!staff && ((Number) session.get("user_id")).longValue() != p.userId()) {
-                throw new BusinessException("SC40301", "无权关闭会话");
-            }
+            Map<String, Object> session = chatAccess.session(sessionNo, true);
+            chatAccess.require(session, p);
             String current = String.valueOf(session.get("status"));
             if ("CLOSED".equals(current) || hasIdempotencyRecord("SESSION", sessionNo, "CLOSE", key)) {
                 recordIdempotency("SESSION", sessionNo, "CLOSE", key, "CLOSED");
@@ -295,10 +359,10 @@ class ServiceCenterController {
                     SET status='CLOSED', queue_position=0, closed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
                     WHERE id=? AND status <> 'CLOSED'
                     """, session.get("id"));
-            appendMessage(((Number) session.get("id")).longValue(), "SYSTEM", p.userId(), "TEXT", "会话已关闭");
+            appendMessage(((Number) session.get("id")).longValue(), sessionNo, "SYSTEM", p.userId(), "TEXT", "会话已关闭");
             recordIdempotency("SESSION", sessionNo, "CLOSE", key, "CLOSED");
         });
-        return ok(sessionDetail(sessionNo, p.userId(), staff), r);
+        return ok(sessionDetail(chatAccess.session(sessionNo, false)), r);
     }
 
     @PostMapping({"/service/sessions/{sessionNo}/reopen", "/admin/service/sessions/{sessionNo}/reopen"})
@@ -308,13 +372,10 @@ class ServiceCenterController {
                                                    @RequestHeader(value = "X-Idempotency-Key", required = false) String idempHeader,
                                                    @AuthenticationPrincipal AuthPrincipal p,
                                                    HttpServletRequest r) {
-        boolean staff = isStaff(p);
         String key = firstNonBlank(idempHeader, idempotencyKey);
         tx.executeWithoutResult(status -> {
-            Map<String, Object> session = loadSessionForUpdate(sessionNo);
-            if (!staff && ((Number) session.get("user_id")).longValue() != p.userId()) {
-                throw new BusinessException("SC40301", "无权重开该会话");
-            }
+            Map<String, Object> session = chatAccess.session(sessionNo, true);
+            chatAccess.require(session, p);
             if (hasIdempotencyRecord("SESSION", sessionNo, "REOPEN", key)) {
                 return;
             }
@@ -340,10 +401,10 @@ class ServiceCenterController {
             String msg = reservedAgent == null
                     ? "会话已重开，当前排队第 " + queuePos + " 位"
                     : "会话已重开，客服坐席 " + reservedAgent + " 已接入";
-            appendMessage(((Number) session.get("id")).longValue(), "SYSTEM", p.userId(), "TEXT", msg);
+            appendMessage(((Number) session.get("id")).longValue(), sessionNo, "SYSTEM", p.userId(), "TEXT", msg);
             recordIdempotency("SESSION", sessionNo, "REOPEN", key, newStatus);
         });
-        return ok(sessionDetail(sessionNo, p.userId(), staff), r);
+        return ok(sessionDetail(chatAccess.session(sessionNo, false)), r);
     }
 
     @PostMapping("/service/tickets")
@@ -667,8 +728,9 @@ class ServiceCenterController {
     ApiResponse<Map<String, Object>> caseLookup(@RequestParam(required = false) String orderNo,
                                                 @RequestParam(required = false) String aftersaleNo,
                                                 @RequestParam(required = false) Long userId,
+                                                @AuthenticationPrincipal AuthPrincipal p,
                                                 HttpServletRequest r) {
-        return ok(resolveCaseContext(orderNo, aftersaleNo, userId), r);
+        return ok(resolveCaseContext(orderNo, aftersaleNo, userId, p, r.getAttribute("requestId")), r);
     }
 
     @GetMapping("/admin/service/orders/{orderNo}/context")
@@ -676,8 +738,9 @@ class ServiceCenterController {
     ApiResponse<Map<String, Object>> orderContext(@PathVariable String orderNo,
                                                   @RequestParam(required = false) String aftersaleNo,
                                                   @RequestParam(required = false) Long userId,
-                                                  HttpServletRequest r) {
-        return ok(resolveCaseContext(orderNo, aftersaleNo, userId), r);
+                                                  @AuthenticationPrincipal AuthPrincipal p,
+                                                HttpServletRequest r) {
+        return ok(resolveCaseContext(orderNo, aftersaleNo, userId, p, r.getAttribute("requestId")), r);
     }
 
     @PostMapping("/messages/send")
@@ -722,57 +785,43 @@ class ServiceCenterController {
         }, p.userId()), r);
     }
 
-    private Map<String, Object> resolveCaseContext(String rawOrderNo, String rawAftersaleNo, Long requestedUserId) {
+    private Map<String, Object> resolveCaseContext(String rawOrderNo, String rawAftersaleNo, Long requestedUserId,
+                                                   AuthPrincipal principal, Object requestId) {
         String orderNo = trimToNull(rawOrderNo);
         String aftersaleNo = trimToNull(rawAftersaleNo);
         if (orderNo == null && aftersaleNo == null) {
             throw new BusinessException("SC40002", "orderNo 或 aftersaleNo 至少填写一个");
         }
-
-        slaService.scanAndPersistBreaches(Instant.now());
-
-        if (orderNo == null && aftersaleNo != null) {
-            orderNo = inferOrderNoByAftersaleNo(aftersaleNo);
+        if ((orderNo != null && orderNo.length() > 64) || (aftersaleNo != null && aftersaleNo.length() > 64)
+                || (requestedUserId != null && requestedUserId <= 0)) {
+            throw new BusinessException("SC40002", "无效的售后查询参数");
         }
+        boolean oversight = ChatAccess.admin(principal)
+                || ("BACKOFFICE".equals(principal.audience()) && principal.hasRole("OPS"));
+        if (!oversight && !ChatAccess.agent(principal)) throw new BusinessException("SC40301", "无权查询售后");
 
-        List<Map<String, Object>> stages = queryStages(orderNo, aftersaleNo);
-        if (orderNo == null && !stages.isEmpty() && stages.getFirst().get("orderNo") != null) {
-            orderNo = String.valueOf(stages.getFirst().get("orderNo"));
+        CaseRef ref = new CaseRef(orderNo, aftersaleNo);
+        long resolvedUserId = requestedUserId == null ? findCaseBuyer(ref, principal, oversight) : requestedUserId;
+        chatAccess.audit("CASE_LOOKUP", principal, Objects.toString(orderNo, "") + "/" +
+                Objects.toString(aftersaleNo, ""), resolvedUserId, requestId);
+
+        var aftersaleRemote = lookupClient.lookupAftersale(orderNo, aftersaleNo, resolvedUserId);
+        List<Map<String, Object>> stages = queryStages(ref, resolvedUserId);
+        List<Map<String, Object>> tickets = queryCaseTickets(ref, resolvedUserId);
+        List<Map<String, Object>> sessions = queryCaseSessions(ref, resolvedUserId);
+        List<Map<String, Object>> notifications = queryCaseNotifications(ref, resolvedUserId);
+        List<Map<String, Object>> breaches = queryCaseBreaches(tickets);
+
+        if (orderNo == null) {
+            orderNo = firstNonBlank((String) aftersaleRemote.details().get("orderNo"), firstNonBlank(
+                    firstNonNullValue(stages, "orderNo"), firstNonBlank(firstNonNullValue(tickets, "orderNo"),
+                    firstNonNullValue(sessions, "orderNo"))));
         }
-        if (aftersaleNo == null && !stages.isEmpty() && stages.getFirst().get("aftersaleNo") != null) {
-            aftersaleNo = String.valueOf(stages.getFirst().get("aftersaleNo"));
-        }
-
-        List<Map<String, Object>> tickets = queryCaseTickets(orderNo, aftersaleNo);
-        List<Map<String, Object>> breaches = queryCaseBreaches(orderNo, aftersaleNo, tickets);
-        List<Map<String, Object>> sessions = queryCaseSessions(orderNo, aftersaleNo);
-        List<Map<String, Object>> notifications = queryCaseNotifications(orderNo, aftersaleNo);
-
         if (aftersaleNo == null) {
-            aftersaleNo = firstNonNullValue(tickets, "aftersaleNo");
+            aftersaleNo = firstNonBlank(firstNonNullValue(stages, "aftersaleNo"), firstNonBlank(
+                    firstNonNullValue(tickets, "aftersaleNo"), firstNonNullValue(sessions, "aftersaleNo")));
         }
-        if (aftersaleNo == null) {
-            aftersaleNo = firstNonNullValue(sessions, "aftersaleNo");
-        }
-        if (aftersaleNo == null) {
-            aftersaleNo = extractPayloadField(notifications, "aftersaleNo");
-        }
-
-        Long resolvedUserId = requestedUserId;
-        if (resolvedUserId == null) resolvedUserId = firstLongValue(stages, "userId");
-        if (resolvedUserId == null) resolvedUserId = firstLongValue(tickets, "userId");
-        if (resolvedUserId == null) resolvedUserId = firstLongValue(sessions, "userId");
-        if (resolvedUserId == null) resolvedUserId = firstLongValue(notifications, "receiverId");
-
-        OrderAftersaleLookupClient.LookupResult aftersaleRemote = lookupClient.lookupAftersale(orderNo, aftersaleNo);
-        if (orderNo == null && aftersaleRemote.details().get("orderNo") != null) {
-            orderNo = String.valueOf(aftersaleRemote.details().get("orderNo"));
-        }
-        if (aftersaleNo == null && aftersaleRemote.details().get("aftersaleNo") != null) {
-            aftersaleNo = String.valueOf(aftersaleRemote.details().get("aftersaleNo"));
-        }
-
-        OrderAftersaleLookupClient.LookupResult tradeRemote = lookupClient.lookupOrder(orderNo, resolvedUserId);
+        var tradeRemote = lookupClient.lookupOrder(orderNo, resolvedUserId);
 
         String orderStatus = "UNKNOWN";
         String orderSource = "NONE";
@@ -826,46 +875,58 @@ class ServiceCenterController {
         return out;
     }
 
-    private String inferOrderNoByAftersaleNo(String aftersaleNo) {
-        var stageRows = jdbc.queryForList(
-                "SELECT order_no FROM service_aftersale_stage WHERE aftersale_no=? AND order_no IS NOT NULL LIMIT 1",
-                aftersaleNo);
-        if (!stageRows.isEmpty()) return String.valueOf(stageRows.getFirst().get("order_no"));
-
-        var tkRows = jdbc.queryForList(
-                "SELECT order_no FROM service_ticket WHERE aftersale_no=? AND order_no IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-                aftersaleNo);
-        if (!tkRows.isEmpty()) return String.valueOf(tkRows.getFirst().get("order_no"));
-
-        var ssRows = jdbc.queryForList(
-                "SELECT order_no FROM service_session WHERE aftersale_no=? AND order_no IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-                aftersaleNo);
-        if (!ssRows.isEmpty()) return String.valueOf(ssRows.getFirst().get("order_no"));
-
-        var nRows = jdbc.queryForList("SELECT payload_json FROM notification_task ORDER BY created_at DESC LIMIT 200");
-        for (Map<String, Object> row : nRows) {
-            JsonNode node = parseJson(row.get("payload_json"));
-            if (node != null && aftersaleNo.equals(node.path("aftersaleNo").asText(null))) {
-                String ord = trimToNull(node.path("orderNo").asText(null));
-                if (ord != null) return ord;
-            }
-        }
-        return null;
+    private long findCaseBuyer(CaseRef ref, AuthPrincipal principal, boolean oversight) {
+        Set<Long> buyers = new HashSet<>();
+        buyers.addAll(localBuyers("service_ticket", "assignee_id", ref, principal, oversight));
+        buyers.addAll(localBuyers("service_session", "agent_id", ref, principal, oversight));
+        if (oversight) buyers.addAll(localBuyers("service_aftersale_stage", null, ref, principal, true));
+        if (buyers.isEmpty()) throw new BusinessException("SC40306", "缺少有权访问的买家记录，请指定 userId");
+        if (buyers.size() > 1) throw new BusinessException("SC40906", "存在多个买家，请指定 userId");
+        return buyers.iterator().next();
     }
 
-    private List<Map<String, Object>> queryStages(String orderNo, String aftersaleNo) {
-        String sql;
-        Object[] params;
-        if (orderNo != null && aftersaleNo != null) {
-            sql = "SELECT order_no, aftersale_no, user_id, merchant_id, order_status, aftersale_stage, source, detail, synced_at FROM service_aftersale_stage WHERE order_no=? OR aftersale_no=? ORDER BY updated_at DESC";
-            params = new Object[]{orderNo, aftersaleNo};
-        } else if (orderNo != null) {
-            sql = "SELECT order_no, aftersale_no, user_id, merchant_id, order_status, aftersale_stage, source, detail, synced_at FROM service_aftersale_stage WHERE order_no=? ORDER BY updated_at DESC";
-            params = new Object[]{orderNo};
-        } else {
-            sql = "SELECT order_no, aftersale_no, user_id, merchant_id, order_status, aftersale_stage, source, detail, synced_at FROM service_aftersale_stage WHERE aftersale_no=? ORDER BY updated_at DESC";
-            params = new Object[]{aftersaleNo};
+    private List<Long> localBuyers(String table, String assignmentColumn, CaseRef ref,
+                                  AuthPrincipal principal, boolean oversight) {
+        String sql = "SELECT DISTINCT c.user_id FROM " + table + " c";
+        List<Object> args = ref.arguments();
+        if (!oversight) {
+            sql += " JOIN service_agent a ON a.id=c." + assignmentColumn + " AND a.user_id=?";
+            args.addFirst(principal.userId());
         }
+        return jdbc.queryForList(sql + " WHERE c.user_id>0 AND " + ref.predicate() + " LIMIT 2", Long.class,
+                args.toArray());
+    }
+
+    private record CaseRef(String orderNo, String aftersaleNo) {
+        String predicate() {
+            if (orderNo == null) return "c.aftersale_no=?";
+            return aftersaleNo == null ? "c.order_no=?" : "c.order_no=? AND c.aftersale_no=?";
+        }
+
+        List<Object> arguments() {
+            List<Object> args = new ArrayList<>();
+            if (orderNo != null) args.add(orderNo);
+            if (aftersaleNo != null) args.add(aftersaleNo);
+            return args;
+        }
+
+        Object[] forBuyer(long buyerId) {
+            var args = arguments();
+            args.addFirst(buyerId);
+            return args.toArray();
+        }
+
+        boolean matches(JsonNode payload) {
+            return (orderNo == null || orderNo.equals(payload.path("orderNo").asText()))
+                    && (aftersaleNo == null || aftersaleNo.equals(payload.path("aftersaleNo").asText()));
+        }
+    }
+
+    private List<Map<String, Object>> queryStages(CaseRef ref, long buyerId) {
+        String sql = """
+                SELECT order_no, aftersale_no, user_id, merchant_id, order_status, aftersale_stage, source, detail, synced_at
+                FROM service_aftersale_stage c WHERE c.user_id=? AND
+                """ + ref.predicate() + " ORDER BY updated_at DESC, id DESC LIMIT 50";
         return jdbc.query(sql, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("orderNo", rs.getString("order_no"));
@@ -878,33 +939,16 @@ class ServiceCenterController {
             m.put("detail", rs.getString("detail"));
             m.put("syncedAt", rs.getTimestamp("synced_at"));
             return m;
-        }, params);
+        }, ref.forBuyer(buyerId));
     }
 
-    private List<Map<String, Object>> queryCaseTickets(String orderNo, String aftersaleNo) {
-        StringBuilder sql = new StringBuilder("""
+    private List<Map<String, Object>> queryCaseTickets(CaseRef ref, long buyerId) {
+        String sql = """
                 SELECT ticket_no, user_id, order_no, aftersale_no, category, priority, status,
                        assignee_id, reopen_count, title, sla_due_at, sla_breached, sla_breached_at, created_at
-                FROM service_ticket WHERE
-                """);
-        List<Object> params = new ArrayList<>();
-        if (orderNo != null && aftersaleNo != null) {
-            sql.append(" (order_no=? OR aftersale_no=? OR content LIKE ? OR content LIKE ?)");
-            params.add(orderNo);
-            params.add(aftersaleNo);
-            params.add("%" + orderNo + "%");
-            params.add("%" + aftersaleNo + "%");
-        } else if (orderNo != null) {
-            sql.append(" (order_no=? OR content LIKE ?)");
-            params.add(orderNo);
-            params.add("%" + orderNo + "%");
-        } else {
-            sql.append(" (aftersale_no=? OR content LIKE ?)");
-            params.add(aftersaleNo);
-            params.add("%" + aftersaleNo + "%");
-        }
-        sql.append(" ORDER BY created_at DESC LIMIT 50");
-        return jdbc.query(sql.toString(), (rs, i) -> {
+                FROM service_ticket c WHERE c.user_id=? AND
+                """ + ref.predicate() + " ORDER BY created_at DESC, id DESC LIMIT 50";
+        return jdbc.query(sql, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("ticketNo", rs.getString("ticket_no"));
             m.put("userId", rs.getObject("user_id"));
@@ -921,38 +965,18 @@ class ServiceCenterController {
             m.put("slaBreachedAt", rs.getTimestamp("sla_breached_at"));
             m.put("createdAt", rs.getTimestamp("created_at"));
             return m;
-        }, params.toArray());
+        }, ref.forBuyer(buyerId));
     }
 
-    private List<Map<String, Object>> queryCaseBreaches(String orderNo, String aftersaleNo, List<Map<String, Object>> tickets) {
-        Set<String> ticketNos = new LinkedHashSet<>();
-        for (Map<String, Object> t : tickets) {
-            if (t.get("ticketNo") != null) ticketNos.add(String.valueOf(t.get("ticketNo")));
-        }
-        StringBuilder sql = new StringBuilder("""
+    private List<Map<String, Object>> queryCaseBreaches(List<Map<String, Object>> tickets) {
+        var refs = tickets.stream().map(ticket -> ticket.get("ticketNo")).distinct().toList();
+        if (refs.isEmpty()) return List.of();
+        String sql = """
                 SELECT ticket_no, order_no, aftersale_no, priority, ticket_status,
                        sla_due_at, breached_at, overdue_seconds, resolved_at, trace_status
-                FROM service_sla_breach WHERE (
-                """);
-        List<Object> params = new ArrayList<>();
-        List<String> clauses = new ArrayList<>();
-        if (orderNo != null) {
-            clauses.add("order_no=?");
-            params.add(orderNo);
-        }
-        if (aftersaleNo != null) {
-            clauses.add("aftersale_no=?");
-            params.add(aftersaleNo);
-        }
-        if (!ticketNos.isEmpty()) {
-            clauses.add("ticket_no IN (" + String.join(",", Collections.nCopies(ticketNos.size(), "?")) + ")");
-            params.addAll(ticketNos);
-        }
-        if (clauses.isEmpty()) {
-            return List.of();
-        }
-        sql.append(String.join(" OR ", clauses)).append(") ORDER BY breached_at DESC LIMIT 50");
-        return jdbc.query(sql.toString(), (rs, i) -> {
+                FROM service_sla_breach WHERE ticket_no IN (
+                """ + String.join(",", Collections.nCopies(refs.size(), "?")) + ") ORDER BY breached_at DESC LIMIT 50";
+        return jdbc.query(sql, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("ticketNo", rs.getString("ticket_no"));
             m.put("orderNo", rs.getString("order_no"));
@@ -965,22 +989,14 @@ class ServiceCenterController {
             m.put("resolvedAt", rs.getTimestamp("resolved_at"));
             m.put("traceStatus", rs.getString("trace_status"));
             return m;
-        }, params.toArray());
+        }, refs.toArray());
     }
 
-    private List<Map<String, Object>> queryCaseSessions(String orderNo, String aftersaleNo) {
-        String sql;
-        Object[] params;
-        if (orderNo != null && aftersaleNo != null) {
-            sql = "SELECT session_no, user_id, agent_id, order_no, aftersale_no, status, queue_position, reopen_count, created_at FROM service_session WHERE order_no=? OR aftersale_no=? ORDER BY created_at DESC LIMIT 50";
-            params = new Object[]{orderNo, aftersaleNo};
-        } else if (orderNo != null) {
-            sql = "SELECT session_no, user_id, agent_id, order_no, aftersale_no, status, queue_position, reopen_count, created_at FROM service_session WHERE order_no=? ORDER BY created_at DESC LIMIT 50";
-            params = new Object[]{orderNo};
-        } else {
-            sql = "SELECT session_no, user_id, agent_id, order_no, aftersale_no, status, queue_position, reopen_count, created_at FROM service_session WHERE aftersale_no=? ORDER BY created_at DESC LIMIT 50";
-            params = new Object[]{aftersaleNo};
-        }
+    private List<Map<String, Object>> queryCaseSessions(CaseRef ref, long buyerId) {
+        String sql = """
+                SELECT session_no, user_id, agent_id, order_no, aftersale_no, status, queue_position, reopen_count, created_at
+                FROM service_session c WHERE c.user_id=? AND
+                """ + ref.predicate() + " ORDER BY created_at DESC, id DESC LIMIT 50";
         return jdbc.query(sql, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("sessionNo", rs.getString("session_no"));
@@ -993,13 +1009,13 @@ class ServiceCenterController {
             m.put("reopenCount", rs.getInt("reopen_count"));
             m.put("createdAt", rs.getTimestamp("created_at"));
             return m;
-        }, params);
+        }, ref.forBuyer(buyerId));
     }
 
-    private List<Map<String, Object>> queryCaseNotifications(String orderNo, String aftersaleNo) {
+    private List<Map<String, Object>> queryCaseNotifications(CaseRef ref, long buyerId) {
         var rows = jdbc.query("""
                 SELECT task_no, scene, channel, receiver_id, status, payload_json, created_at
-                FROM notification_task ORDER BY created_at DESC LIMIT 200
+                FROM notification_task WHERE receiver_id=? ORDER BY created_at DESC, id DESC LIMIT 200
                 """, (rs, i) -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("taskNo", rs.getString("task_no"));
@@ -1010,23 +1026,31 @@ class ServiceCenterController {
             m.put("payload", rs.getString("payload_json"));
             m.put("createdAt", rs.getTimestamp("created_at"));
             return m;
-        });
-        List<Map<String, Object>> matched = new ArrayList<>();
-        for (Map<String, Object> row : rows) {
+        }, buyerId);
+        return rows.stream().filter(row -> {
             JsonNode payload = parseJson(row.get("payload"));
-            if (payload == null) continue;
-            String pOrder = trimToNull(payload.path("orderNo").asText(null));
-            String pAftersale = trimToNull(payload.path("aftersaleNo").asText(null));
-            boolean matches = (orderNo != null && orderNo.equals(pOrder))
-                    || (aftersaleNo != null && aftersaleNo.equals(pAftersale));
-            if (matches) {
-                matched.add(row);
-            }
-        }
-        return matched;
+            return payload != null && ref.matches(payload);
+        }).toList();
     }
 
-    private void transferLockedSession(Map<String, Object> session, String sessionNo, Long oldAgentId, long targetAgentId, long operatorId) {
+    private void claimLockedSession(Map<String, Object> session, String sessionNo, long agentId, long skillId,
+                                    long operatorId, String key) {
+        int reserved = jdbc.update("""
+                UPDATE service_agent SET active_sessions=active_sessions+1
+                WHERE id=? AND user_id=? AND skill_group_id=? AND status='ONLINE' AND active_sessions<max_sessions
+                """, agentId, operatorId, skillId);
+        if (reserved != 1) throw new BusinessException("SC40903", "坐席当前暂无空闲接待名额");
+        jdbc.update("""
+                UPDATE service_session SET agent_id=?, status='ASSIGNED', queue_position=0,
+                    assigned_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?
+                """, agentId, session.get("id"));
+        appendMessage(((Number) session.get("id")).longValue(), sessionNo, "SYSTEM", operatorId, "TEXT",
+                "会话已分配至坐席 " + agentId);
+        recordIdempotency("SESSION", sessionNo, "ASSIGN", key, "ASSIGNED");
+    }
+
+    private void transferLockedSession(Map<String, Object> session, String sessionNo, Long oldAgentId,
+                                       long targetAgentId, AuthPrincipal principal) {
         long sid = ((Number) session.get("id")).longValue();
         String current = String.valueOf(session.get("status"));
         if (oldAgentId != null && oldAgentId < targetAgentId) {
@@ -1038,8 +1062,10 @@ class ServiceCenterController {
                 lockAgent(oldAgentId);
             }
         }
-        if (jdbc.queryForList("SELECT id FROM service_agent WHERE id=?", targetAgentId).isEmpty()) {
-            throw new BusinessException("SC40404", "目标坐席不存在");
+        var target = jdbc.queryForList("SELECT skill_group_id FROM service_agent WHERE id=?", Long.class, targetAgentId);
+        if (target.isEmpty()) throw new BusinessException("SC40404", "目标坐席不存在");
+        if (!ChatAccess.admin(principal) && !target.getFirst().equals(asLong(session.get("skill_group_id")))) {
+            throw new BusinessException("SC40301", "只能转接至同一技能组");
         }
         int reserved = jdbc.update("""
                 UPDATE service_agent
@@ -1057,7 +1083,7 @@ class ServiceCenterController {
                 SET agent_id=?, status='ASSIGNED', queue_position=0, assigned_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
                 WHERE id=?
                 """, targetAgentId, sid);
-        appendMessage(sid, "SYSTEM", operatorId, "TEXT", "会话已转接至坐席 " + targetAgentId);
+        appendMessage(sid, sessionNo, "SYSTEM", principal.userId(), "TEXT", "会话已转接至坐席 " + targetAgentId);
     }
 
     private void lockSkillGroup(long skillId) {
@@ -1173,30 +1199,23 @@ class ServiceCenterController {
         return Map.of("taskNo", no, "status", "SENT", "channel", ch);
     }
 
-    private void appendMessage(long sessionId, String senderType, long senderId, String contentType, String content) {
+    private String appendMessage(long sessionId, String sessionNo, String senderType, long senderId,
+                                 String contentType, String content) {
+        long id = DistributedId.next();
+        Instant sentAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         jdbc.update("""
                 INSERT INTO service_message(id,session_id,sender_type,sender_id,content_type,content,sent_at)
                 VALUES(?,?,?,?,?,?,?)
-                """, DistributedId.next(), sessionId, senderType, senderId, contentType, content, Timestamp.from(Instant.now()));
-    }
-
-    private Map<String, Object> loadSession(String no) {
-        var rows = jdbc.queryForList("SELECT * FROM service_session WHERE session_no=?", no);
-        if (rows.isEmpty()) throw new BusinessException("SC40401", "会话不存在");
-        return rows.getFirst();
-    }
-
-    private Map<String, Object> loadSessionForUpdate(String no) {
-        var rows = jdbc.queryForList("SELECT * FROM service_session WHERE session_no=? FOR UPDATE", no);
-        if (rows.isEmpty()) throw new BusinessException("SC40401", "会话不存在");
-        return rows.getFirst();
-    }
-
-    private Map<String, Object> sessionDetail(String no, long userId, boolean staff) {
-        Map<String, Object> s = loadSession(no);
-        if (!staff && ((Number) s.get("user_id")).longValue() != userId) {
-            throw new BusinessException("SC40301", "无权查看该会话");
+                """, id, sessionId, senderType, senderId, contentType, content, Timestamp.from(sentAt));
+        String messageId = Long.toString(id);
+        if (chatFanout != null) {
+            chatFanout.afterCommit(new ChatEvent(sessionNo,
+                    new ChatEvent.Message(messageId, senderType, senderId, contentType, content, sentAt)));
         }
+        return messageId;
+    }
+
+    private Map<String, Object> sessionDetail(Map<String, Object> s) {
         String status = String.valueOf(s.get("status"));
         int queuePos = s.get("queue_position") instanceof Number n ? n.intValue() : 0;
         Map<String, Object> d = new LinkedHashMap<>();
@@ -1335,25 +1354,6 @@ class ServiceCenterController {
         return null;
     }
 
-    private static Long firstLongValue(List<Map<String, Object>> rows, String key) {
-        for (Map<String, Object> row : rows) {
-            Long val = asLong(row.get(key));
-            if (val != null && val > 0) return val;
-        }
-        return null;
-    }
-
-    private String extractPayloadField(List<Map<String, Object>> notifications, String field) {
-        for (Map<String, Object> n : notifications) {
-            JsonNode node = parseJson(n.get("payload"));
-            if (node != null) {
-                String val = trimToNull(node.path(field).asText(null));
-                if (val != null) return val;
-            }
-        }
-        return null;
-    }
-
     private static boolean hasNotificationScene(List<Map<String, Object>> notifications, String scene) {
         for (Map<String, Object> n : notifications) {
             if (scene.equals(String.valueOf(n.get("scene")))) return true;
@@ -1391,7 +1391,7 @@ class ServiceCenterController {
     }
 
     record OpenSession(Long skillGroupId, String source, String orderNo, String aftersaleNo, String idempotencyKey) {}
-    record ChatBody(@NotBlank String content) {}
+    record ChatBody(@NotBlank @Size(max = 2000) String content) {}
     record TicketBody(@NotBlank String category,
                       @Pattern(regexp = "LOW|NORMAL|HIGH|URGENT") String priority,
                       @NotBlank String title,

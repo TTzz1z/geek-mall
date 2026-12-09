@@ -18,7 +18,6 @@ final class AuthCookieSupport {
     static final String REFRESH_COOKIE = "geek_refresh_token";
     static final String CSRF_COOKIE = "geek_csrf";
     static final String CSRF_HEADER = "X-CSRF-Token";
-    static final String REVOKED_TOKEN_PREFIX = "auth:token:revoked:";
     static final String AUTH_ACCESS_TOKEN_ATTR = "authAccessToken";
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
@@ -40,10 +39,6 @@ final class AuthCookieSupport {
         } catch (Exception exception) {
             throw new IllegalStateException(exception);
         }
-    }
-
-    static String revokedTokenKey(String accessToken) {
-        return REVOKED_TOKEN_PREFIX + sha256(accessToken);
     }
 
     static String extractCookie(HttpServletRequest request, String name) {

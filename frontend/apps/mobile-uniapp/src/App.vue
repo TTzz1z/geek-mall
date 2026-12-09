@@ -44,7 +44,7 @@ page {
 }
 
 .btn-primary.brand {
-  background: #ff6a2b;
+  background: #a83b15;
 }
 
 .btn-primary.disabled {
@@ -52,7 +52,7 @@ page {
 }
 
 .muted {
-  color: #8b919a;
+  color: #56636b;
   font-size: 24rpx;
 }
 
@@ -84,8 +84,31 @@ page {
 .empty {
   padding: 160rpx 48rpx;
   text-align: center;
-  color: #8b919a;
+  color: #56636b;
   font-size: 28rpx;
   line-height: 1.6;
 }
+
+button.btn-primary, button.bar-btn, button.composer-send {
+  box-sizing: border-box;
+  margin-inline: 0;
+  font-family: inherit;
+  line-height: 1.2;
+}
+button.btn-primary::after, button.bar-btn::after, button.composer-send::after { border: none; }
+.card { overflow-wrap: anywhere; border: 1rpx solid #e6eeeb; }
+/* #ifdef H5 */
+:where(button, input, a, [tabindex]):focus-visible {
+  outline: 3px solid #006856;
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: .01ms !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
+/* #endif */
 </style>

@@ -175,7 +175,7 @@ class AuthService {
                     Timestamp.from(now), AuthCookieSupport.sha256(refreshToken), userId);
         }
         if (accessToken != null && !accessToken.isBlank()) {
-            redis.opsForValue().set(AuthCookieSupport.revokedTokenKey(accessToken), "1", properties.accessTtl());
+            redis.opsForValue().set(AuthAccessKeys.revokedTokenKey(accessToken), "1", properties.accessTtl());
         }
         audit(userId, "AUTH", "LOGOUT", null, requestId, now);
     }
@@ -310,7 +310,7 @@ class AuthService {
 
     private TokenPair tokens(AuthPrincipal principal, String refreshToken) {
         String accessToken = jwtService.issue(principal, properties.accessTtl());
-        redis.delete(AuthCookieSupport.revokedTokenKey(accessToken));
+        redis.delete(AuthAccessKeys.revokedTokenKey(accessToken));
         return new TokenPair(accessToken, refreshToken,
                 properties.accessTtl().toSeconds(), principal);
     }

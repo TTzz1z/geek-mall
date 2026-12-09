@@ -44,7 +44,7 @@ class RetrievalEvaluation {
     }
 
     Map<String, Object> evaluateDataset(String datasetName, List<Judgment> items, int k, String split) {
-        if (!List.of("DEV", "TEST").contains(split)) throw new BusinessException("AI40006", "评测 split 必须是 DEV 或 TEST");
+        if (!List.of("DEV", "TEST", "HOLDOUT").contains(split)) throw new BusinessException("AI40006", "评测 split 必须是 DEV、TEST 或 HOLDOUT");
         if (!rag.indexingComplete()) throw new BusinessException("AI50315", "索引重建尚未完成");
         int limit = Math.max(1, Math.min(20, k));
         var selected = items.stream().filter(test -> split.equals(test.split())).toList();
@@ -92,6 +92,10 @@ class RetrievalEvaluation {
             detail.put("retrieved", sources);
             detail.put("missingField", missingField);
             detail.put("rejectedReasons", rejectedReasons);
+            detail.put("fallbacks", assessment == null ? List.of() : assessment.fallbacks());
+            detail.put("citationCount", citations.size());
+            detail.put("unsupportedCitations", citations.stream()
+                    .filter(c -> !FieldEvidenceGrounder.supports(test.query(), test.scope(), c)).count());
             detail.put("versions", citations.stream().map(c -> c.sourceId() + ":" + c.versionNo()).toList());
             detail.put("latencyMs", latency);
             detail.put("scores", score);

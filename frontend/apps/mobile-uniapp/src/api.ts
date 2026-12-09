@@ -1,8 +1,12 @@
 import type { ApiResponse, TokenPair } from '@geek-mall/api-types'
 import { apiBase } from './config'
+import { createAnalyticsSession } from '@geek-mall/shared-utils'
 
 const ACCESS = 'geek.mobile.accessToken'
 const REFRESH = 'geek.mobile.refreshToken'
+const IDENTITY = 'geek.mobile.analyticsIdentity'
+const analytics = createAnalyticsSession('mobile')
+const analyticsSessionId = () => analytics.id(getAccessToken() ? String(uni.getStorageSync(IDENTITY) || 'existing-user') : '')
 
 export function getAccessToken(): string {
   return uni.getStorageSync(ACCESS) || ''
@@ -12,14 +16,18 @@ export function getRefreshToken(): string {
   return uni.getStorageSync(REFRESH) || ''
 }
 
-export function setTokens(tokens: Pick<TokenPair, 'accessToken' | 'refreshToken'>) {
+export function setTokens(tokens: Pick<TokenPair, 'accessToken' | 'refreshToken'> & Partial<Pick<TokenPair, 'principal'>>) {
+  if (tokens.principal?.userId != null) uni.setStorageSync(IDENTITY, tokens.principal.userId)
   uni.setStorageSync(ACCESS, tokens.accessToken)
   uni.setStorageSync(REFRESH, tokens.refreshToken)
+  analyticsSessionId()
 }
 
 export function clearTokens() {
   uni.removeStorageSync(ACCESS)
   uni.removeStorageSync(REFRESH)
+  uni.removeStorageSync(IDENTITY)
+  analytics.rotate()
 }
 
 export function isLoggedIn(): boolean {
@@ -56,6 +64,7 @@ async function rawRequest<T>(
     'Content-Type': 'application/json',
     'X-Request-Id': requestId(),
     'X-Client-Type': 'MOBILE',
+    'X-Analytics-Session-Id': analyticsSessionId(),
     ...(init.headers || {})
   }
   if (init.auth !== false) {

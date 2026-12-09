@@ -28,6 +28,7 @@ geek:
     issuer: geek-mall
   elasticsearch-url: ${ELASTICSEARCH_URL:http://localhost:9200}
   product-service-url: ${PRODUCT_SERVICE_URL:http://localhost:9002}
+  inventory-service-url: ${INVENTORY_SERVICE_URL:http://localhost:9003}
   internal-key: ${INTERNAL_SERVICE_KEY:CHANGE_ME_INTERNAL_SERVICE_KEY}
 management:
   endpoints.web.exposure.include: health,info,prometheus

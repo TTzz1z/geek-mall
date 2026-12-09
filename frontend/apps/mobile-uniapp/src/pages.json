@@ -61,6 +61,10 @@
       "style": { "navigationBarTitleText": "消息中心" }
     },
     {
+      "path": "pages/invoices/invoices",
+      "style": { "navigationBarTitleText": "发票管理" }
+    },
+    {
       "path": "pages/address/address",
       "style": { "navigationBarTitleText": "收货地址" }
     }

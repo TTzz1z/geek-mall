@@ -23,15 +23,16 @@ import reactor.core.publisher.Mono;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 @Component
 class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
     static final String ACCESS_COOKIE = "geek_access_token";
     static final String CSRF_COOKIE = "geek_csrf";
     static final String CSRF_HEADER = "X-CSRF-Token";
-    static final String REVOKED_TOKEN_PREFIX = "auth:token:revoked:";
+    private static final Pattern AB_ASSIGNMENT = Pattern.compile("/api/v1/marketing/ab/[^/;]+");
+    private static final Pattern AB_EXPOSURE = Pattern.compile("/api/v1/marketing/ab/[^/;]+/exposures");
 
     private static final Set<HttpMethod> MUTATING_METHODS = Set.of(
             HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE
@@ -53,11 +54,16 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
         if (isInternalPath(path)) {
             return writeError(exchange, HttpStatus.FORBIDDEN, "AU40304", "禁止通过网关访问内部服务接口");
         }
-        if (isPublic(path)) {
+        if (ServiceChatWebSocket.isUpgrade(exchange.getRequest()) || isPublic(path)) {
             return chain.filter(exchange);
         }
 
         String authorization = exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+        HttpMethod method = exchange.getRequest().getMethod();
+        if (isOptionalAbAuthentication(method, path) && authorization == null
+                && !exchange.getRequest().getCookies().containsKey(ACCESS_COOKIE)) {
+            return chain.filter(exchange);
+        }
         final String token;
         final boolean cookieAuth;
         if (authorization != null && authorization.startsWith("Bearer ")) {
@@ -78,12 +84,12 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
 
         final AuthPrincipal principal;
         try {
-            principal = jwtService.parse(token);
+            principal = jwtService.parseVerified(token).principal();
         } catch (JwtException | IllegalArgumentException exception) {
             return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "访问凭证无效或已过期");
         }
 
-        if (cookieAuth && isMutatingMethod(exchange.getRequest().getMethod()) && !validCsrf(exchange)) {
+        if (cookieAuth && isMutatingMethod(method) && !validCsrf(exchange)) {
             return writeError(exchange, HttpStatus.FORBIDDEN, "AU40302", "CSRF 校验失败，请刷新页面重试");
         }
 
@@ -93,7 +99,7 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
                     if (Boolean.TRUE.equals(disabled)) {
                         return writeError(exchange, HttpStatus.UNAUTHORIZED, "AU40101", "账号已停用，访问凭证已失效");
                     }
-                    return redis.hasKey(revokedTokenKey(token))
+                    return redis.hasKey(AuthAccessKeys.revokedTokenKey(token))
                             .defaultIfEmpty(false)
                             .flatMap(revoked -> {
                                 if (Boolean.TRUE.equals(revoked)) {
@@ -124,11 +130,15 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
                 || path.equals("/api/v1/products/categories/tree") || path.equals("/api/v1/products/brands")
                 || path.startsWith("/api/v1/search/") || path.startsWith("/api/v1/shops/")
                 || path.startsWith("/api/v1/cms/pages/")
-                || path.startsWith("/api/v1/marketing/ab/")
                 || path.equals("/api/v1/marketing/seckill/sessions")
                 || path.startsWith("/actuator/health") || path.startsWith("/actuator/prometheus")
                 || path.startsWith("/actuator/info") || path.startsWith("/v3/api-docs")
                 || path.startsWith("/swagger-ui");
+    }
+
+    private static boolean isOptionalAbAuthentication(HttpMethod method, String path) {
+        return (HttpMethod.GET.equals(method) && AB_ASSIGNMENT.matcher(path).matches())
+                || (HttpMethod.POST.equals(method) && AB_EXPOSURE.matcher(path).matches());
     }
 
     private static boolean isMutatingMethod(HttpMethod method) {
@@ -156,16 +166,6 @@ class GatewayAuthenticationFilter implements GlobalFilter, Ordered {
         return MessageDigest.isEqual(
                 cookieVal.getBytes(StandardCharsets.UTF_8),
                 trimmedHeader.getBytes(StandardCharsets.UTF_8));
-    }
-
-    static String revokedTokenKey(String accessToken) {
-        try {
-            String digest = HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(accessToken.getBytes(StandardCharsets.UTF_8)));
-            return REVOKED_TOKEN_PREFIX + digest;
-        } catch (Exception exception) {
-            throw new IllegalStateException(exception);
-        }
     }
 
     private Mono<Void> writeError(ServerWebExchange exchange, HttpStatus status, String code, String message) {

@@ -3,32 +3,72 @@ global:
   evaluation_interval: 15s
 
 rule_files:
-  - /etc/prometheus/alerts.yml
+  - alerts.yml
 
 scrape_configs:
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
 
+  - job_name: spring-actuator
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["gateway:8080"]
+        labels: {service: gateway}
+      - targets: ["auth-system:9001"]
+        labels: {service: auth-system}
+      - targets: ["merchant-product:9002"]
+        labels: {service: merchant-product}
+      - targets: ["inventory-fulfillment:9003"]
+        labels: {service: inventory-fulfillment}
+      - targets: ["search-recommend:9004"]
+        labels: {service: search-recommend}
+      - targets: ["trade:9005"]
+        labels: {service: trade}
+      - targets: ["member:9006"]
+        labels: {service: member}
+      - targets: ["marketing:9007"]
+        labels: {service: marketing}
+      - targets: ["aftersale:9008"]
+        labels: {service: aftersale}
+      - targets: ["service-center:9009"]
+        labels: {service: service-center}
+      - targets: ["settlement:9010"]
+        labels: {service: settlement}
+      - targets: ["ai:9011"]
+        labels: {service: ai}
+
   - job_name: blackbox-http
     metrics_path: /probe
     params:
       module: [http_2xx]
     static_configs:
-      - targets:
-          - http://host.docker.internal:8080/actuator/health
-          - http://host.docker.internal:9001/actuator/health
-          - http://host.docker.internal:9002/actuator/health
-          - http://host.docker.internal:9003/actuator/health
-          - http://host.docker.internal:9004/actuator/health
-          - http://host.docker.internal:9005/actuator/health
-          - http://host.docker.internal:9006/actuator/health
-          - http://host.docker.internal:9007/actuator/health
-          - http://host.docker.internal:9008/actuator/health
-          - http://host.docker.internal:9009/actuator/health
-          - http://host.docker.internal:9010/actuator/health
-          - http://host.docker.internal:9011/actuator/health
-          - http://host.docker.internal:8088/
+      - targets: ["http://gateway:8080/actuator/health"]
+        labels: {service: gateway}
+      - targets: ["http://auth-system:9001/actuator/health"]
+        labels: {service: auth-system}
+      - targets: ["http://merchant-product:9002/actuator/health"]
+        labels: {service: merchant-product}
+      - targets: ["http://inventory-fulfillment:9003/actuator/health"]
+        labels: {service: inventory-fulfillment}
+      - targets: ["http://search-recommend:9004/actuator/health"]
+        labels: {service: search-recommend}
+      - targets: ["http://trade:9005/actuator/health"]
+        labels: {service: trade}
+      - targets: ["http://member:9006/actuator/health"]
+        labels: {service: member}
+      - targets: ["http://marketing:9007/actuator/health"]
+        labels: {service: marketing}
+      - targets: ["http://aftersale:9008/actuator/health"]
+        labels: {service: aftersale}
+      - targets: ["http://service-center:9009/actuator/health"]
+        labels: {service: service-center}
+      - targets: ["http://settlement:9010/actuator/health"]
+        labels: {service: settlement}
+      - targets: ["http://ai:9011/actuator/health"]
+        labels: {service: ai}
+      - targets: ["http://mall-web/healthz"]
+        labels: {service: mall-web}
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target
@@ -37,17 +77,25 @@ scrape_configs:
       - target_label: __address__
         replacement: blackbox:9115
 
-  - job_name: spring-actuator
-    metrics_path: /actuator/prometheus
+  - job_name: rabbitmq
     static_configs:
-      - targets:
-          - host.docker.internal:8080
-          - host.docker.internal:9001
-          - host.docker.internal:9005
-        labels:
-          env: local
+      - targets: ["rabbitmq:15692"]
 
-  - job_name: ai-actuator
-    metrics_path: /actuator/prometheus
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics, queue_delivery_metrics, exchange_metrics]
     static_configs:
-      - targets: ["ai:9011"]
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: mysql
+    static_configs:
+      - targets: ["mysql-exporter:9104"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]

@@ -17,6 +17,7 @@ const FlagshipCertView = () => import('./views/FlagshipCertView.vue')
 const DashboardView = () => import('./views/DashboardView.vue')
 const MarketingSeckillView = () => import('./views/MarketingSeckillView.vue')
 const SettlementAdminView = () => import('./views/SettlementAdminView.vue')
+const AdminInvoicesView = () => import('./views/AdminInvoicesView.vue')
 const ServiceTicketView = () => import('./views/ServiceTicketView.vue')
 const AbTestView = () => import('./views/AbTestView.vue')
 const AiOpsView = () => import('./views/AiOpsView.vue')
@@ -44,6 +45,7 @@ export const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/aftersales', component: FulfillmentAftersaleView, meta: { title: '售后审核', permission: 'merchant:order:view' } },
   { path: '/arbitrations', component: ArbitrationView, meta: { title: '平台仲裁', permission: 'system:user:view' } },
   { path: '/settlements', component: SettlementAdminView, meta: { title: '商家结算', permission: 'merchant:settlement:view' } },
+  { path: '/invoices', component: AdminInvoicesView, meta: { title: '发票队列', permission: 'invoice:read:any' } },
   { path: '/service-tickets', component: ServiceTicketView, meta: { title: '客服工单', permission: 'system:user:view' } },
   { path: '/ab-tests', component: AbTestView, meta: { title: 'A/B 测试', permission: 'cms:page:edit' } },
   { path: '/ai-ops', component: AiOpsView, meta: { title: 'AI 调用与评测', permission: 'system:user:view' } },

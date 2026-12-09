@@ -1,6 +1,6 @@
 # Geek Mall 经营与结算指标字典（Metrics Dictionary）
 
-> **单一事实来源（Single Source of Truth）**：本文档统一财务结算、运营后台（`admin-web`）、商家看板与运营大屏（`ops-screen`）的指标口径、数据源、归因规则、时区与异常语义。任何展示指标均须可从结算明细表重算验证。
+> **单一事实来源（Single Source of Truth）**：本文档统一财务结算、运营后台（`admin-web`）、商家看板与运营大屏（`ops-screen`）的指标口径、数据源、归因规则、时区与异常语义。财务指标可从结算明细重算，行为转化率可从独立的行为事件投影重算。
 
 ---
 
@@ -8,7 +8,7 @@
 
 | 项目 | 约定 |
 |---|---|
-| **业务时区** | `Asia/Shanghai`（UTC+8）。Java 服务使用 `ZoneId.of("Asia/Shanghai")`，MySQL 连接强制 `serverTimezone=Asia/Shanghai`。自然日窗口为当日 `00:00:00.000` 至 `23:59:59.999`（UTC+8）。 |
+| **业务时区** | 财务自然日使用 `Asia/Shanghai`（UTC+8），MySQL 连接使用 `serverTimezone=Asia/Shanghai`。行为事件时间、转化队列日期与迟到截止时间使用 UTC。 |
 | **权威数据源** | 订单结算明细：`geek_settlement.settlement_pending_item`；退款流水明细：`geek_settlement.settlement_refund_application`；日维度事实汇总：`geek_settlement.analytics_metric_daily`；结算单与余额：`settlement_statement` / `settlement_statement_item` / `withdrawal_request`。 |
 | **数据来源隔离 (`data_source`)** | `LIVE`（运行时真实交易/测试产生的结算与退款记录）与 `SEED`（`R__phase5_settlement_seed.sql` 演示基线数据）严格分离。平台与商家实时看板默认仅聚合 `data_source = 'LIVE'`，绝不将演示种子混入实时事实。 |
 | **更新频率** | 后端指标随 `/api/v1/internal/settlement/order-completed` 与 `/api/v1/internal/settlement/refund` 事件事务实时重算写入 `analytics_metric_daily`；每日 `00:05 (Asia/Shanghai)` 由 `AnalyticsDailyCarryJob` 执行跨日检查（不复制昨日数值到今日）；`ops-screen` 每 `10s` 轮询刷新。 |
@@ -108,9 +108,18 @@
   - 实时明细口径：`COALESCE(SUM(income - commission - refund_amount), 0.00)`（来自 `settlement_pending_item`）。
   - 账单可提现口径：已确认结算单 `SUM(payable)` 减去占用中提现申请 `SUM(amount)`（`status IN ('PENDING','APPROVED','PAID')`）。当发生**先提现后退款**时，`netBalance` 允许为负（表示商家欠款冲抵），`availableBalance = max(0, netBalance)`；因 `analytics_metric_daily` 要求非负，`PAYABLE_AMOUNT` 在查询接口实时计算返回，不向 `analytics_metric_daily` 写入负值。
 
-### 2.7 `AI_CONVERT_RATE`（AI 推荐转化率 — 非实时种子指标说明）
+### 2.7 行为转化率
 
-- **现状边界**：当前仓库尚无实时曝光/推荐归因埋点表进入 `geek_settlement`，该指标仅存在于 `R__phase5_settlement_seed.sql`（`0.1240`，`data_source = 'SEED'`）。因此大屏与看板不得将其作为实时交易事实展示。
+| 指标 | 分母 | 分子 |
+|---|---|---|
+| `AI_CONVERT_RATE` | UTC 队列日期内至少完成一次有效购物对话、且该次对话带分析会话的去重登录账号。 | 同账号同会话的订单通过实际使用的结算预览关联到该次对话，满足 `turn ≤ preview ≤ payment < turn + 24h`。按 `orderNo` 去重，同一账号在同日只贡献一次转化。 |
+| `AB_PAID_CONVERT_RATE` | 每个实验中每个登录账号按 UTC 事件时间选第一条有效渲染曝光，归入该条曝光的变体和日期。 | 同账号同会话的订单通过实际使用的预览关联到该条曝光，满足 `exposure ≤ preview ≤ payment < exposure + 7d`。每个账号在每个实验中只贡献一次转化。 |
+
+- 投影输入为 `ai.turn.completed.v1`、`marketing.ab.exposed.v1`、`trade.checkout.previewed.v1` 和 `payment.payment.succeeded.v1`。`behavioral_event_receipt` 记录消费事件 ID，`behavioral_ai_turn`、`behavioral_ab_exposure`、`behavioral_checkout_preview` 和 `behavioral_payment` 分别按对话、曝光及分组、预览和订单及支付业务键去重。无归因历史支付、跨账号/会话或会话为空的事件不参与支付关联。未完成关联的乱序事件可在后续查询时补齐。
+- 截止时间为队列日期结束后的归因窗口（1 天或 7 天）加 72 小时。到达时间等于或晚于截止时间的事实保留在投影中供审计，不改变已成熟队列。退款使用财务退款口径，支付转化按首笔成功支付计算。
+- `GET /api/v1/admin/analytics/conversion?from=YYYY-MM-DD&to=YYYY-MM-DD[&experimentCode=…]` 供 `SYSTEM_ADMIN` 和 `OPS` 查询，首尾日期均计入，最多 31 天。返回 UTC `asOf`、`dataSource` 和 `rows`。指定实验时仅返回该实验的转化。没有符合条件的队列时返回 `EMPTY`，分母为零时 `rate` 为 `null`，成熟前 `provisional` 为 `true`。
+- `diagnostics` 按曝光日期、实验和变体返回 `guestExposureCount` 与 `renderedAssignmentCount`。`assignments` 从 Marketing 查询按分组日期统计的实际分组数，含未渲染分组，单独返回 `LIVE`、`EMPTY` 或 `UNAVAILABLE`。访客登录后使用新的账号与会话归因，访客曝光不计入登录队列。
+- 行为投影与财务表独立。模拟器中真实执行的操作属于 `LIVE`，历史大屏 `AI_CONVERT_RATE=0.1240` 属于 `SEED`。部署通过 `ANALYTICS_ACTOR_KEY` 为行为生产者配置共享的专用归因密钥，Marketing 可通过 `MARKETING_AB_SIGNING_KEY` 单独配置凭证签名密钥。
 
 ---
 

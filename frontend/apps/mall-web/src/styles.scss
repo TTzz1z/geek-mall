@@ -1699,3 +1699,34 @@ html, body { overflow-x: clip; }
     position: static;
   }
 }
+
+.hero {
+  min-height: clamp(430px, 42vw, 650px);
+  background-color: #182722;
+  background-position: center 46%;
+}
+.hero::after { background: linear-gradient(90deg, #0a1919e8, #13231f88 49%, transparent 80%); }
+.hero-copy h1 { max-width: 15ch; font-size: clamp(38px, 5vw, 76px); line-height: 1.07; text-wrap: balance; }
+.hero-copy h2 { max-width: 36ch; line-height: 1.4; margin-block: 14px 26px; }
+.hero :focus-visible { outline-color: #fce49b; }
+.product-tile { min-width: 0; border-color: #dfe7e4; }
+.product-tile:is(:hover, :focus-within) { border-color: var(--geek-line-strong); }
+.home-skeleton { display: grid; gap: 16px; }
+.home-skeleton span { width: min(640px, 100%); height: 48px; border-radius: 12px; background: linear-gradient(100deg, #f0f4f2 34%, #e1e9e6 50%, #f0f4f2 66%); background-size: 200% 100%; animation: shop-skeleton 1.8s ease-in-out infinite; }
+@keyframes shop-skeleton { to { background-position: -200% 0; } }
+.search-preferences { display: flex; gap: 12px 20px; align-items: center; flex-wrap: wrap; padding: 14px 0; }
+.search-preferences label { display: flex; gap: 8px; align-items: center; }
+.search-preferences input[type="checkbox"] { width: 18px; height: 18px; accent-color: #006f61; }
+.search-preferences select { max-width: 100%; padding: 6px 8px; border: 1px solid var(--geek-line-strong); border-radius: 8px; background: #fff; }
+.service-chat { padding: 22px; border: 1px solid var(--geek-line-strong); border-radius: 16px; background: #f7faf9; margin-block: 0 22px; }
+.service-chat-history { list-style: none; display: grid; gap: 10px; padding: 0; max-height: 320px; overflow: auto; }
+.service-chat-history li { padding: 10px 14px; border-inline-start: 3px solid #308375; background: white; border-radius: 8px; overflow-wrap: anywhere; }
+.service-chat-history p { margin: 4px 0 0; }
+.case-timeline { margin: 20px 0; padding-inline-start: 24px; display: grid; gap: 8px; color: #415351; }
+.case-timeline [aria-current="step"] { color: #006252; font-weight: 750; }
+@media (max-width: 600px) {
+  .hero { min-height: 430px; }
+  .hero-copy { padding-inline: 22px; }
+  .hero::after { background: linear-gradient(90deg, #0a1919e8, #13231f66); }
+  .search-preferences { align-items: start; }
+}

@@ -221,7 +221,7 @@ class InventoryService {
         );
     }
 
-    private void stockLog(long merchantId, long warehouseId, long skuId, String type, String businessNo, int physical, int locked) {
+    void stockLog(long merchantId, long warehouseId, long skuId, String type, String businessNo, int physical, int locked) {
         Map<String, Object> stock = jdbc.queryForMap("SELECT physical_qty,locked_qty FROM inventory_sku_stock WHERE merchant_id=? AND warehouse_id=? AND sku_id=?", merchantId, warehouseId, skuId);
         int afterPhysical = number(stock.get("physical_qty"));
         jdbc.update("INSERT INTO inventory_stock_log(id,merchant_id,warehouse_id,sku_id,business_type,business_no,change_physical,change_locked,before_physical,after_physical,operator_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,0,CURRENT_TIMESTAMP)", DistributedId.next(), merchantId, warehouseId, skuId, type, businessNo, physical, locked, afterPhysical - physical, afterPhysical);

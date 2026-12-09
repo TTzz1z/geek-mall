@@ -39,8 +39,13 @@ export const aftersaleApi = {
   apply: (body: { orderNo: string; orderItemId: number; merchantId: number; type: string; quantity: number; reason: string; amount?: number }) =>
     mallApi.request<any>('/api/v1/aftersales', { method: 'POST', body: JSON.stringify(body) }),
   cancel: (no: string) => mallApi.request<any>(`/api/v1/aftersales/${no}/cancel`, { method: 'POST' }),
-  returnLogistics: (no: string, trackingNo: string) =>
-    mallApi.request<any>(`/api/v1/aftersales/${no}/return-logistics?trackingNo=${encodeURIComponent(trackingNo)}`, { method: 'POST' }),
+  returnLogistics: (no: string, trackingNo: string, carrierCode = '', key?: string) =>
+    mallApi.request<any>(`/api/v1/aftersales/${no}/return-logistics?${new URLSearchParams({ trackingNo, ...(carrierCode ? { carrierCode } : {}) })}`,
+      { method: 'POST', headers: key ? { 'X-Idempotency-Key': key } : undefined }),
+  confirmReceipt: (no: string, key: string) =>
+    mallApi.request(`/api/v1/aftersales/${encodeURIComponent(no)}/confirm-receipt`, {
+      method: 'POST', headers: { 'X-Idempotency-Key': key }
+    }),
   arbitration: (no: string, reason: string) =>
     mallApi.request<any>(`/api/v1/aftersales/${no}/arbitration?reason=${encodeURIComponent(reason)}`, { method: 'POST' })
 }

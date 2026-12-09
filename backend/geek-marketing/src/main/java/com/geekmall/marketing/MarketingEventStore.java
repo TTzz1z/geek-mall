@@ -21,11 +21,15 @@ class MarketingEventStore {
     }
 
     void append(String aggregateType, String aggregateId, String type, Map<String, Object> payload) {
+        append(aggregateType, aggregateId, type, payload, Instant.now());
+    }
+
+    void append(String aggregateType, String aggregateId, String type, Map<String, Object> payload, Instant occurredAt) {
         String eventId = UUID.randomUUID().toString();
         Map<String, Object> envelope = Map.of(
                 "eventId", eventId,
                 "eventType", type,
-                "occurredAt", Instant.now().toString(),
+                "occurredAt", occurredAt.toString(),
                 "producer", "geek-marketing",
                 "aggregateId", aggregateId,
                 "version", 1,

@@ -19,6 +19,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
@@ -44,6 +45,7 @@ class SettlementController {
     private final AnalyticsDailyCarryJob analyticsDailyCarryJob;
     private final TransactionTemplate tx;
     private final Clock clock;
+    private final SettlementStatementProjection statements;
 
     @Autowired
     SettlementController(JdbcTemplate jdbc, ObjectMapper mapper,
@@ -86,6 +88,7 @@ class SettlementController {
         this.internalKey = internalKey;
         this.defaultRate = defaultRate;
         this.clock = clock;
+        this.statements = new SettlementStatementProjection(jdbc, clock);
     }
 
     @PostMapping("/internal/settlement/order-completed")
@@ -104,7 +107,7 @@ class SettlementController {
             return ok(Map.of("status", "IDEMPOTENT", "orderItemId", body.orderItemId()), r);
         }
         BigDecimal rawRefund = jdbc.queryForObject("""
-                SELECT COALESCE(SUM(amount),0) FROM settlement_refund_application WHERE order_item_id=?
+                SELECT COALESCE(SUM(amount),0) FROM settlement_refund_application WHERE order_item_id=? AND data_source='LIVE'
                 """, BigDecimal.class, body.orderItemId());
         BigDecimal refund = SettlementCalculator.applyRefund(BigDecimal.ZERO, rawRefund, body.income());
         String status = refund.signum() > 0 && refund.compareTo(body.income()) >= 0 ? "REFUNDED" : "PENDING";
@@ -151,7 +154,7 @@ class SettlementController {
             throw new BusinessException("ST40904", "退款编号或售后单已用于其他请求");
         }
 
-        var rows = jdbc.queryForList("SELECT * FROM settlement_pending_item WHERE order_item_id=? FOR UPDATE", body.orderItemId());
+        var rows = jdbc.queryForList("SELECT * FROM settlement_pending_item WHERE order_item_id=? AND data_source='LIVE' FOR UPDATE", body.orderItemId());
         recomputeLiveDailyMetrics(bizDate);
         if (rows.isEmpty()) {
             return Map.of("status", "RECORDED", "orderItemId", body.orderItemId());
@@ -218,7 +221,7 @@ class SettlementController {
         var statements = jdbc.queryForList("""
                 SELECT s.id,s.income,s.commission,s.refund,s.adjustment
                 FROM settlement_statement s JOIN settlement_statement_item i ON i.statement_id=s.id
-                WHERE i.source_type='ORDER_ITEM' AND i.source_id=? FOR UPDATE
+                WHERE i.source_type='ORDER_ITEM' AND i.source_id=? AND s.data_source<>'SEED' FOR UPDATE
                 """, String.valueOf(itemId));
         if (statements.isEmpty()) {
             return;
@@ -241,7 +244,7 @@ class SettlementController {
             BigDecimal refund = ((BigDecimal) statement.get("refund")).add(delta);
             BigDecimal payable = SettlementCalculator.payable((BigDecimal) statement.get("income"),
                     (BigDecimal) statement.get("commission"), refund, (BigDecimal) statement.get("adjustment"));
-            jdbc.update("UPDATE settlement_statement SET refund=?,payable=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            jdbc.update("UPDATE settlement_statement SET refund=?,payable=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     refund, payable, statementId);
         }
     }
@@ -250,16 +253,18 @@ class SettlementController {
     @PreAuthorize("hasRole('MERCHANT')")
     @Transactional
     ApiResponse<Map<String, Object>> generate(@RequestParam(required = false) String periodEnd,
+                                              @RequestParam(defaultValue = "LIVE") String source,
                                               @AuthenticationPrincipal AuthPrincipal p,
                                               HttpServletRequest r) {
         long merchantId = TenantContext.requireMerchantId();
-        LocalDate end = periodEnd == null ? LocalDate.now() : LocalDate.parse(periodEnd);
+        source = SettlementStatementProjection.source(source);
+        LocalDate end = periodEnd == null ? currentBizDate() : LocalDate.parse(periodEnd);
         LocalDate start = end.minusDays(6);
         var items = jdbc.queryForList("""
                 SELECT * FROM settlement_pending_item
-                WHERE merchant_id=? AND status='PENDING' AND created_at < ?
+                WHERE merchant_id=? AND data_source=? AND status='PENDING' AND created_at < ?
                 FOR UPDATE
-                """, merchantId, Timestamp.from(end.plusDays(1).atStartOfDay().toInstant(java.time.ZoneOffset.ofHours(8))));
+                """, merchantId, source, Timestamp.from(end.plusDays(1).atStartOfDay(BIZ_ZONE).toInstant()));
         if (items.isEmpty()) {
             throw new BusinessException("ST40001", "无可结算明细");
         }
@@ -276,10 +281,11 @@ class SettlementController {
         String no = "ST" + sid;
         Instant now = Instant.now();
         jdbc.update("""
-                INSERT INTO settlement_statement(id,settlement_no,merchant_id,period_start,period_end,income,commission,refund,adjustment,payable,status,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,0,?, 'PENDING',?,?)
+                INSERT INTO settlement_statement(id,settlement_no,merchant_id,period_start,period_end,income,commission,
+                    refund,adjustment,payable,status,data_source,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,0,?,'PENDING',?,?,?)
                 """, sid, no, merchantId, Date.valueOf(start), Date.valueOf(end), income, commission, refund, payable,
-                Timestamp.from(now), Timestamp.from(now));
+                source, Timestamp.from(now), Timestamp.from(now));
         for (var item : items) {
             long orderItemId = ((Number) item.get("order_item_id")).longValue();
             jdbc.update("INSERT INTO settlement_statement_item(id,statement_id,source_type,source_id,amount) VALUES(?,?,?,?,?)",
@@ -290,8 +296,8 @@ class SettlementController {
                 BigDecimal remainingCap = itemRefundTotal;
                 var refundApps = jdbc.queryForList("""
                         SELECT refund_no, amount FROM settlement_refund_application
-                        WHERE order_item_id=? ORDER BY created_at, refund_no
-                        """, orderItemId);
+                        WHERE order_item_id=? AND data_source=? ORDER BY created_at, refund_no
+                        """, orderItemId, source);
                 for (var app : refundApps) {
                     if (remainingCap.signum() <= 0) break;
                     String refundNo = String.valueOf(app.get("refund_no"));
@@ -314,7 +320,7 @@ class SettlementController {
             jdbc.update("UPDATE settlement_pending_item SET status='SETTLED', settle_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     item.get("id"));
         }
-        return ok(statementDetail(no, merchantId, true), r);
+        return ok(statements.read(no, merchantId, null, null, false).detail(), r);
     }
 
     @GetMapping("/merchant/settlements")
@@ -323,7 +329,7 @@ class SettlementController {
         long merchantId = TenantContext.requireMerchantId();
         var rows = jdbc.queryForList("""
                 SELECT settlement_no, period_start, period_end,
-                       income, commission, refund, payable, status, created_at
+                       income, commission, refund, payable, status, created_at, data_source, revision
                 FROM settlement_statement WHERE merchant_id=? ORDER BY created_at DESC LIMIT 50
                 """, merchantId);
         List<Map<String, Object>> out = new ArrayList<>(rows.size());
@@ -337,6 +343,8 @@ class SettlementController {
             item.put("refund", row.get("refund"));
             item.put("payable", row.get("payable"));
             item.put("status", row.get("status"));
+            item.put("source", row.get("data_source"));
+            item.put("revision", row.get("revision"));
             item.put("createdAt", row.get("created_at"));
             out.add(item);
         }
@@ -348,13 +356,13 @@ class SettlementController {
     ApiResponse<Map<String, Object>> balance(HttpServletRequest r) {
         long merchantId = TenantContext.requireMerchantId();
         BigDecimal confirmed = nz(jdbc.queryForObject(
-                "SELECT COALESCE(SUM(payable),0) FROM settlement_statement WHERE merchant_id=? AND status='CONFIRMED'",
+                "SELECT COALESCE(SUM(payable),0) FROM settlement_statement WHERE merchant_id=? AND data_source='LIVE' AND status='CONFIRMED'",
                 BigDecimal.class, merchantId));
         BigDecimal pending = nz(jdbc.queryForObject(
-                "SELECT COALESCE(SUM(payable),0) FROM settlement_statement WHERE merchant_id=? AND status='PENDING'",
+                "SELECT COALESCE(SUM(payable),0) FROM settlement_statement WHERE merchant_id=? AND data_source='LIVE' AND status='PENDING'",
                 BigDecimal.class, merchantId));
         BigDecimal refundTotal = nz(jdbc.queryForObject(
-                "SELECT COALESCE(SUM(refund),0) FROM settlement_statement WHERE merchant_id=?",
+                "SELECT COALESCE(SUM(refund),0) FROM settlement_statement WHERE merchant_id=? AND data_source='LIVE' AND status<>'REVIEW_REQUIRED'",
                 BigDecimal.class, merchantId));
         BigDecimal withdrawn = nz(jdbc.queryForObject(
                 "SELECT COALESCE(SUM(amount),0) FROM withdrawal_request WHERE merchant_id=? AND status IN ('PENDING','APPROVED','PAID')",
@@ -375,8 +383,16 @@ class SettlementController {
 
     @GetMapping("/merchant/settlements/{settlementNo}")
     @PreAuthorize("hasRole('MERCHANT')")
-    ApiResponse<Map<String, Object>> detail(@PathVariable String settlementNo, HttpServletRequest r) {
-        return ok(statementDetail(settlementNo, TenantContext.requireMerchantId(), true), r);
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public ApiResponse<Map<String, Object>> detail(@PathVariable String settlementNo, HttpServletRequest r) {
+        return ok(statements.read(settlementNo, TenantContext.requireMerchantId(), null, null, false).detail(), r);
+    }
+
+    @GetMapping("/admin/settlements/{settlementNo}")
+    @PreAuthorize("hasAnyRole('SYSTEM_ADMIN','OPS')")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public ApiResponse<Map<String, Object>> adminDetail(@PathVariable String settlementNo, HttpServletRequest r) {
+        return ok(statements.read(settlementNo, null, null, null, false).detail(), r);
     }
 
     @PostMapping("/merchant/settlements/{settlementNo}/confirm")
@@ -388,9 +404,9 @@ class SettlementController {
         if (!"PENDING".equals(String.valueOf(st.get("status")))) {
             throw new BusinessException("ST40002", "结算单状态不可确认");
         }
-        jdbc.update("UPDATE settlement_statement SET status='CONFIRMED', confirmed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        jdbc.update("UPDATE settlement_statement SET status='CONFIRMED', revision=revision+1, confirmed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 st.get("id"));
-        return ok(statementDetail(settlementNo, merchantId, true), r);
+        return ok(statements.read(settlementNo, merchantId, null, null, false).detail(), r);
     }
 
     @PostMapping("/merchant/withdrawals")
@@ -398,7 +414,7 @@ class SettlementController {
     ApiResponse<Map<String, Object>> withdraw(@Valid @RequestBody WithdrawBody body, HttpServletRequest r) {
         long merchantId = TenantContext.requireMerchantId();
         return ok(tx.execute(s -> {
-            jdbc.queryForList("SELECT id FROM settlement_statement WHERE merchant_id=? AND status='CONFIRMED' FOR UPDATE", merchantId);
+            jdbc.queryForList("SELECT id FROM settlement_statement WHERE merchant_id=? AND data_source='LIVE' AND status='CONFIRMED' FOR UPDATE", merchantId);
             jdbc.queryForList("SELECT id FROM withdrawal_request WHERE merchant_id=? FOR UPDATE", merchantId);
             BigDecimal available = availableBalance(merchantId);
             if (body.amount().compareTo(available) > 0) {
@@ -506,30 +522,7 @@ class SettlementController {
         return ok(Map.of("titleId", id, "title", body.title()), r);
     }
 
-    @PostMapping("/user/invoices")
-    @PreAuthorize("hasRole('USER')")
-    @Transactional
-    ApiResponse<Map<String, Object>> applyInvoice(@Valid @RequestBody InvoiceBody body,
-                                                  @AuthenticationPrincipal AuthPrincipal p,
-                                                  HttpServletRequest r) {
-        long id = DistributedId.next();
-        String no = "IV" + id;
-        Instant now = Instant.now();
-        jdbc.update("""
-                INSERT INTO invoice_application(id,application_no,user_id,order_no,title_id,amount,status,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,'ISSUED',?,?)
-                """, id, no, p.userId(), body.orderNo(), body.titleId(), body.amount(), Timestamp.from(now), Timestamp.from(now));
-        return ok(Map.of("applicationNo", no, "status", "ISSUED", "provider", "SIMULATED"), r);
-    }
 
-    @GetMapping("/user/invoices")
-    @PreAuthorize("hasRole('USER')")
-    ApiResponse<List<Map<String, Object>>> myInvoices(@AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
-        return ok(jdbc.queryForList("""
-                SELECT application_no AS applicationNo, order_no AS orderNo, amount, status, created_at AS createdAt
-                FROM invoice_application WHERE user_id=? ORDER BY created_at DESC LIMIT 50
-                """, p.userId()), r);
-    }
 
     @GetMapping("/user/invoices/titles")
     @PreAuthorize("hasRole('USER')")
@@ -792,7 +785,7 @@ class SettlementController {
 
     private BigDecimal availableBalance(long merchantId) {
         BigDecimal confirmed = nz(jdbc.queryForObject(
-                "SELECT COALESCE(SUM(payable),0) FROM settlement_statement WHERE merchant_id=? AND status='CONFIRMED'",
+                "SELECT COALESCE(SUM(payable),0) FROM settlement_statement WHERE merchant_id=? AND data_source='LIVE' AND status='CONFIRMED'",
                 BigDecimal.class, merchantId));
         BigDecimal withdrawn = nz(jdbc.queryForObject(
                 "SELECT COALESCE(SUM(amount),0) FROM withdrawal_request WHERE merchant_id=? AND status IN ('PENDING','APPROVED','PAID')",
@@ -812,37 +805,7 @@ class SettlementController {
         return rows.getFirst();
     }
 
-    private Map<String, Object> statementDetail(String no, long merchantId, boolean merchantScoped) {
-        Map<String, Object> st = merchantScoped ? loadStatement(no, merchantId, false) : loadStatementAny(no);
-        Map<String, Object> d = new LinkedHashMap<>();
-        d.put("settlementNo", st.get("settlement_no"));
-        d.put("periodStart", st.get("period_start"));
-        d.put("periodEnd", st.get("period_end"));
-        d.put("income", st.get("income"));
-        d.put("commission", st.get("commission"));
-        d.put("refund", st.get("refund"));
-        d.put("payable", st.get("payable"));
-        d.put("status", st.get("status"));
-        var itemRows = jdbc.queryForList(
-                "SELECT source_type, source_id, amount FROM settlement_statement_item WHERE statement_id=? ORDER BY id",
-                st.get("id"));
-        List<Map<String, Object>> items = new ArrayList<>(itemRows.size());
-        for (var ir : itemRows) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("sourceType", ir.get("source_type"));
-            m.put("sourceId", ir.get("source_id"));
-            m.put("amount", ir.get("amount"));
-            items.add(m);
-        }
-        d.put("items", items);
-        return d;
-    }
 
-    private Map<String, Object> loadStatementAny(String no) {
-        var rows = jdbc.queryForList("SELECT * FROM settlement_statement WHERE settlement_no=?", no);
-        if (rows.isEmpty()) throw new BusinessException("ST40402", "结算单不存在");
-        return rows.getFirst();
-    }
 
     private LocalDate currentBizDate() {
         return LocalDate.now(clock.withZone(BIZ_ZONE));
@@ -914,5 +877,5 @@ class SettlementController {
     }
     record WithdrawBody(@NotNull @DecimalMin("0.01") BigDecimal amount, String bankSnapshot) {}
     record TitleBody(@NotBlank String titleType, @NotBlank String title, String taxNo) {}
-    record InvoiceBody(@NotBlank String orderNo, @NotNull Long titleId, @NotNull @DecimalMin("0.01") BigDecimal amount) {}
+
 }

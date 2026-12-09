@@ -4,6 +4,7 @@ import com.geekmall.common.api.ApiResponse;
 import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.domain.DistributedId;
 import com.geekmall.common.security.AuthPrincipal;
+import com.geekmall.common.security.InternalServiceAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,11 +20,11 @@ import java.util.Map;
 @RequestMapping("/api/v1")
 class MemberController {
     private final JdbcTemplate jdbc;
-    private final String internalKey;
+    private final InternalServiceAccess.Verifier internalAccess;
 
     MemberController(JdbcTemplate jdbc, @Value("${geek.internal-key}") String internalKey) {
         this.jdbc = jdbc;
-        this.internalKey = internalKey;
+        this.internalAccess = InternalServiceAccess.verifier(internalKey);
     }
 
     @GetMapping("/user/member")
@@ -132,7 +133,7 @@ class MemberController {
     }
 
     private void requireInternal(String key) {
-        if (key == null || !internalKey.equals(key)) throw new BusinessException("AU40304", "内部服务凭证无效");
+        internalAccess.require(key);
     }
 
     private void lockOrder(String orderNo, boolean close) {

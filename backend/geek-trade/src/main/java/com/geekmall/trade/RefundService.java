@@ -7,7 +7,9 @@ import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -20,22 +22,28 @@ class RefundService {
     private final JdbcTemplate jdbc;
     private final SettlementClient settlement;
     private final TradeTasks tasks;
+    private final TradeOrderSupportService invoices;
+    private final TransactionTemplate tx;
 
-    RefundService(JdbcTemplate jdbc, SettlementClient settlement, TradeTasks tasks) {
+    RefundService(JdbcTemplate jdbc, SettlementClient settlement, TradeTasks tasks,
+                  TradeOrderSupportService invoices, PlatformTransactionManager transactionManager) {
         this.jdbc = jdbc;
         this.settlement = settlement;
         this.tasks = tasks;
+        this.invoices = invoices;
+        this.tx = new TransactionTemplate(transactionManager);
     }
 
     @Transactional
     Map<String, Object> refund(String orderNo, long itemId, String aftersaleId, int qty, BigDecimal approvedAmount) {
         var items = jdbc.queryForList("""
-                SELECT i.id,i.order_id,i.quantity,i.aftersale_qty,i.payable_amount,o.status,o.paid_payment_id
+                SELECT i.id,i.order_id,i.sub_order_id,i.quantity,i.aftersale_qty,i.payable_amount,o.status,o.paid_payment_id
                 FROM trade_order_item i JOIN trade_order o ON o.id=i.order_id
                 WHERE i.id=? AND o.order_no=? FOR UPDATE
                 """, itemId, orderNo);
         if (items.isEmpty()) throw new BusinessException("TR40420", "订单项不存在");
         Map<String, Object> item = items.getFirst();
+        invoices.lockSubOrder(((Number) item.get("sub_order_id")).longValue());
         var old = jdbc.queryForList("""
                 SELECT refund_no AS refundNo,amount,status,order_item_id,quantity
                 FROM trade_refund WHERE aftersale_id=? FOR UPDATE
@@ -119,7 +127,9 @@ class RefundService {
 
     boolean settle(String aftersaleId) {
         var rows = jdbc.queryForList("""
-                SELECT id,refund_no,order_item_id,amount,status FROM trade_refund WHERE aftersale_id=?
+                SELECT r.id,r.refund_no,r.order_item_id,r.amount,r.status,i.sub_order_id
+                FROM trade_refund r JOIN trade_order_item i ON i.id=r.order_item_id
+                WHERE r.aftersale_id=?
                 """, aftersaleId);
         if (rows.isEmpty()) return false;
         var refund = rows.getFirst();
@@ -130,10 +140,16 @@ class RefundService {
         if (amount.signum() > 0) {
             settlement.refund(String.valueOf(refund.get("refund_no")), ((Number) refund.get("order_item_id")).longValue(), amount);
         }
-        jdbc.update("""
-                UPDATE trade_refund SET status='SUCCESS',channel_refund_no=?,succeeded_at=CURRENT_TIMESTAMP,
-                    updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PROCESSING'
-                """, "MOCK-" + refund.get("refund_no"), refund.get("id"));
+        long subOrderId = ((Number) refund.get("sub_order_id")).longValue();
+        String refundNo = (String) refund.get("refund_no");
+        tx.executeWithoutResult(txStatus -> {
+            invoices.lockSubOrder(subOrderId);
+            int changed = jdbc.update("""
+                    UPDATE trade_refund SET status='SUCCESS',channel_refund_no=?,succeeded_at=CURRENT_TIMESTAMP,
+                        updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PROCESSING'
+                    """, "MOCK-" + refundNo, refund.get("id"));
+            if (changed == 1) invoices.recordRefundAdjustment(subOrderId, refundNo, amount);
+        });
         log.info("trade.refund.settled aftersaleNo={} refundNo={} requestId={}",
                 aftersaleId, refund.get("refund_no"), MDC.get("request_id"));
         return true;

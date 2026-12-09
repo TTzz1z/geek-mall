@@ -1,0 +1,80 @@
+x-ollama-image: &ollama-image ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+
+services:
+  ai:
+    environment:
+      EMBEDDING_URL: ""
+      AI_MODEL_BUDGET_MODE: ${AI_LEXICAL_BUDGET_MODE:-APPLICATION}
+      ANALYTICS_ACTOR_SECRET: ${ANALYTICS_ACTOR_SECRET:-}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-geek}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
+
+  search-recommend:
+    environment:
+      INVENTORY_SERVICE_URL: http://inventory-fulfillment:9003
+
+  ollama:
+    image: *ollama-image
+    profiles: [ai-local]
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+    volumes:
+      - ai-local-models:/root/.ollama
+    healthcheck:
+      test: [CMD, ollama, list]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  ollama-bge-m3:
+    image: *ollama-image
+    profiles: [ai-local]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama: {condition: service_healthy}
+    entrypoint: [/bin/sh, -ec]
+    command: ['ollama show bge-m3:latest >/dev/null 2>&1 || ollama pull bge-m3:latest']
+
+  ai-local-db:
+    image: mysql:8.4
+    profiles: [ai-local]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-CHANGE_ME_MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: geek_ai_candidate
+      MYSQL_USER: ${MYSQL_USER:-geek}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: [CMD-SHELL, 'mysql -h127.0.0.1 -u"$$MYSQL_USER" -p"$$MYSQL_PASSWORD" "$$MYSQL_DATABASE" -e "SELECT 1"']
+      interval: 5s
+      timeout: 4s
+      retries: 30
+
+  ai-hybrid:
+    extends:
+      file: docker-compose.yml
+      service: ai
+    profiles: [ai-local]
+    depends_on:
+      ai-local-db: {condition: service_healthy}
+      ollama-bge-m3: {condition: service_completed_successfully}
+    environment:
+      AI_MYSQL_URL: jdbc:mysql://ai-local-db:3306/geek_ai_candidate?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_CLOUD_NACOS_DISCOVERY_ENABLED: "false"
+      EMBEDDING_URL: http://ollama:11434/v1
+      EMBEDDING_MODEL: bge-m3
+      EMBEDDING_API_KEY: ""
+      EMBEDDING_MODEL_DIGEST: 7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab
+      KNOWLEDGE_INDEX: geek-knowledge-round2-bge-m3
+      KNOWLEDGE_MINIMUM_SIMILARITY: "0"
+      KNOWLEDGE_REQUIRE_SEMANTIC_GATE: "false"
+      AI_MODEL_BUDGET_MODE: DETERMINISTIC
+      LLM_ENABLED: "false"
+      LLM_API_KEY: ""
+      ANALYTICS_ACTOR_SECRET: ""
+
+volumes:
+  ai-local-models:

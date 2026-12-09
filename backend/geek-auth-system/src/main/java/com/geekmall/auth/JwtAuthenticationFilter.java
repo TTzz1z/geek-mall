@@ -64,13 +64,13 @@ class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         try {
             if (rawToken != null && !rawToken.isBlank()) {
-                AuthPrincipal principal = jwtService.parse(rawToken);
+                AuthPrincipal principal = jwtService.parseVerified(rawToken).principal();
                 if (Boolean.TRUE.equals(redis.hasKey(AuthAccessKeys.disabledUserKey(principal.userId())))) {
                     SecurityContextHolder.clearContext();
                     writeError(request, response, HttpServletResponse.SC_UNAUTHORIZED, "AU40101", "账号已停用，访问凭证已失效");
                     return;
                 }
-                if (Boolean.TRUE.equals(redis.hasKey(AuthCookieSupport.revokedTokenKey(rawToken)))) {
+                if (Boolean.TRUE.equals(redis.hasKey(AuthAccessKeys.revokedTokenKey(rawToken)))) {
                     SecurityContextHolder.clearContext();
                     writeError(request, response, HttpServletResponse.SC_UNAUTHORIZED, "AU40101", "会话已退出，请重新登录");
                     return;

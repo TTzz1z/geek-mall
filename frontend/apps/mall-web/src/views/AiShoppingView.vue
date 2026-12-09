@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { PhPaperPlaneRight as Send, PhSparkle as Sparkle, PhWarning as Warning } from '@phosphor-icons/vue'
-import { mallApi } from '../api'
+import { analyticsSessionId, mallApi, recordAttribution } from '../api'
 import { productCover } from '../catalog/covers'
 
 type ChatItem = {
@@ -208,6 +208,7 @@ async function send(retry?: ChatItem) {
   try {
     await ensureConversation()
     const token = localStorage.getItem('geek.accessToken')
+    const sessionId = analyticsSessionId()
     const response = await fetch(
       `${apiBase}/api/v1/ai/conversations/${conversationNo.value}/stream`,
       {
@@ -219,6 +220,7 @@ async function send(retry?: ChatItem) {
           'Content-Type': 'application/json',
           'X-Request-Id': assistant.requestId!,
           'X-Client-Type': 'WEB',
+          'X-Analytics-Session-Id': sessionId,
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         }
       }
@@ -266,6 +268,8 @@ async function send(retry?: ChatItem) {
         } else if (e.event === 'message.complete') {
           completed = true
           assistant.state = 'completed'
+          const aiTurnId = typeof data.turnId === 'string' ? data.turnId : assistant.turnId
+          if (token && aiTurnId) recordAttribution(sessionId, { aiTurnId })
           if (data.content) assistant.content = String(data.content)
           if (data.agent) assistant.agent = String(data.agent)
           if (Array.isArray(data.tools)) assistant.tools = data.tools as Array<Record<string, unknown>>
@@ -280,7 +284,7 @@ async function send(retry?: ChatItem) {
         }
       }
       await nextTick()
-      listEl.value?.scrollTo({ top: listEl.value.scrollHeight, behavior: 'smooth' })
+      listEl.value?.scrollTo({ top: listEl.value.scrollHeight, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
     }
     if (!completed) throw new Error('连接已结束，回答未完成，请重试')
     if (!assistant.content) assistant.content = '（无内容）'
@@ -295,7 +299,7 @@ async function send(retry?: ChatItem) {
     activeTurnId = ''
     loading.value = false
     await nextTick()
-    listEl.value?.scrollTo({ top: listEl.value.scrollHeight, behavior: 'smooth' })
+    listEl.value?.scrollTo({ top: listEl.value.scrollHeight, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
   }
 }
 

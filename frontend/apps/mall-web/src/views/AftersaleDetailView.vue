@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { getAftersaleStatusMeta, getAftersaleTypeLabel } from '@geek-mall/business-enums'
 import { renderStatusBadgeSymbol } from '@geek-mall/shared-icons'
-import { formatCny, formatDateTime } from '@geek-mall/shared-utils'
+import { aftersaleTimeline, formatCny, formatDateTime, newUuid } from '@geek-mall/shared-utils'
 import { aftersaleApi } from '../api/phase4'
 import { focusActionable } from '../utils/trade-helpers'
 
@@ -15,6 +15,26 @@ const actionError = ref('')
 const actionNotice = ref('')
 const acting = ref(false)
 const trackingNo = ref('')
+const carrierCode = ref('')
+const workflow = computed(() => aftersaleTimeline(detail.value ?? {}))
+let receiptKey = newUuid()
+let returnAttempt: { signature: string; key: string } | undefined
+async function confirmReceipt() {
+  if (acting.value || detail.value?.workflowStage !== 'OUTBOUND_SHIPPED') return
+  acting.value = true
+  actionError.value = ''
+  actionNotice.value = ''
+  try {
+    await aftersaleApi.confirmReceipt(String(route.params.no), receiptKey)
+    receiptKey = newUuid()
+    actionNotice.value = '已确认收到售后寄回商品'
+    await load()
+  } catch (reason) {
+    actionError.value = reason instanceof Error ? reason.message : '确认收货失败'
+  } finally {
+    acting.value = false
+  }
+}
 const arbitrationReason = ref('')
 const trackingInputRef = ref<HTMLInputElement | null>(null)
 const actionErrorRef = ref<HTMLElement | null>(null)
@@ -55,7 +75,17 @@ async function submitReturn() {
   actionError.value = ''
   actionNotice.value = ''
   try {
-    await aftersaleApi.returnLogistics(String(route.params.no), no)
+    const caseNo = String(route.params.no)
+    const carrier = carrierCode.value.trim()
+    if (detail.value?.workflowStage === 'AWAITING_RETURN') {
+      if (!carrier) throw new Error('请填写承运商代码')
+      const signature = JSON.stringify([caseNo, carrier, no])
+      if (returnAttempt?.signature !== signature) returnAttempt = { signature, key: newUuid() }
+      await aftersaleApi.returnLogistics(caseNo, no, carrier, returnAttempt.key)
+      returnAttempt = undefined
+    } else {
+      await aftersaleApi.returnLogistics(caseNo, no)
+    }
     trackingNo.value = ''
     actionNotice.value = '已提交回寄物流单号'
     await load()
@@ -155,13 +185,28 @@ onMounted(load)
           <div><dt>模拟实退金额</dt><dd>{{ formatCny(detail.actualRefundAmount ?? detail.approvedAmount) }}</dd></div>
           <div><dt>申请原因</dt><dd>{{ detail.reason || '—' }}</dd></div>
           <div v-if="detail.approveReason"><dt>审批调额说明</dt><dd>{{ detail.approveReason }}</dd></div>
-          <div v-if="returnTrackingLog"><dt>回寄物流单号</dt><dd>{{ returnTrackingLog.reason }}</dd></div>
+          <div v-if="detail.returnTrackingNo || returnTrackingLog">
+            <dt>回寄物流单号</dt><dd>{{ detail.returnTrackingNo || returnTrackingLog?.reason }}</dd>
+          </div>
+          <div v-if="detail.outboundTrackingNo">
+            <dt>售后发货</dt><dd>{{ detail.outboundCarrierCode }} {{ detail.outboundTrackingNo }}</dd>
+          </div>
         </dl>
 
         <p v-if="actionNotice" class="action-notice" role="status" aria-live="polite">{{ actionNotice }}</p>
         <p v-if="actionError" ref="actionErrorRef" class="inline-error" role="alert" tabindex="-1">{{ actionError }}</p>
 
-        <div v-if="detail.status === 'APPROVED' && detail.type === 'RETURN_REFUND'" class="aftersale-action-box">
+        <ol v-if="workflow.length" data-testid="aftersale-timeline" class="case-timeline" aria-label="售后进度">
+          <li v-for="(step, index) in workflow" :key="index" :aria-current="index === workflow.length - 1 ? 'step' : undefined">
+            {{ step.label }}<small v-if="step.at"> · {{ formatDateTime(step.at) }}</small>
+            <p v-if="step.reason">{{ step.reason }}</p>
+          </li>
+        </ol>
+        <div v-if="detail.workflowStage === 'OUTBOUND_SHIPPED'" class="aftersale-action-box">
+          <button type="button" class="account-cta" :disabled="acting" @click="confirmReceipt">确认收到售后商品</button>
+        </div>
+        <div v-else-if="detail.workflowStage === 'AWAITING_RETURN' || (detail.status === 'APPROVED' && detail.type === 'RETURN_REFUND')" class="aftersale-action-box">
+          <label v-if="detail.workflowStage === 'AWAITING_RETURN'">承运商代码<input v-model="carrierCode" /></label>
           <label for="aftersale-tracking-no">
             <span>回寄物流单号</span>
             <input id="aftersale-tracking-no" ref="trackingInputRef" v-model="trackingNo" placeholder="例如 SF1234567890" />

@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { onLoad, onShow } from '@dcloudio/uni-app'
 import type { TradeOrderDetail, TradeOrderSummary } from '@geek-mall/api-types'
+import { aftersaleTimeline, newUuid } from '@geek-mall/shared-utils'
 import { isLoggedIn, mobileApi } from '../../api'
 import { scrollFocusedIntoView } from '../../utils/keyboard'
 import {
@@ -23,6 +24,30 @@ const detailLoading = ref(false)
 const actionError = ref('')
 const acting = ref(false)
 const trackingNo = ref('')
+const carrierCode = ref('')
+const workflow = computed(() => aftersaleTimeline(detail.value ?? {}))
+const receiptKeys = new Map<string, string>()
+let returnAttempt: { signature: string; key: string } | undefined
+
+async function confirmReceipt() {
+  const no = detail.value?.aftersaleNo
+  if (acting.value || !no || detail.value.workflowStage !== 'OUTBOUND_SHIPPED') return
+  const key = receiptKeys.get(no) ?? newUuid()
+  receiptKeys.set(no, key)
+  acting.value = true
+  actionError.value = ''
+  try {
+    detail.value = await mobileApi.request(`/api/v1/aftersales/${encodeURIComponent(no)}/confirm-receipt`, {
+      method: 'POST', headers: { 'X-Idempotency-Key': key }
+    })
+    receiptKeys.delete(no)
+    await load()
+  } catch (reason) {
+    actionError.value = reason instanceof Error ? reason.message : '确认收货失败'
+  } finally {
+    acting.value = false
+  }
+}
 const arbitrationReason = ref('')
 const keyboardFocused = ref(false)
 
@@ -141,10 +166,18 @@ async function submitReturnLogistics() {
   acting.value = true
   actionError.value = ''
   try {
+    const caseNo = detail.value.aftersaleNo
+    const carrier = carrierCode.value.trim()
+    const hasWorkflow = detail.value.workflowStage === 'AWAITING_RETURN'
+    if (hasWorkflow && !carrier) throw new Error('请填写承运商代码')
+    const signature = JSON.stringify([caseNo, carrier, no])
+    if (hasWorkflow && returnAttempt?.signature !== signature) returnAttempt = { signature, key: newUuid() }
+    const carrierQuery = hasWorkflow ? `&carrierCode=${encodeURIComponent(carrier)}` : ''
     await mobileApi.request(
-      `/api/v1/aftersales/${encodeURIComponent(detail.value.aftersaleNo)}/return-logistics?trackingNo=${encodeURIComponent(no)}`,
-      { method: 'POST' }
+      `/api/v1/aftersales/${encodeURIComponent(caseNo)}/return-logistics?trackingNo=${encodeURIComponent(no)}${carrierQuery}`,
+      { method: 'POST', headers: hasWorkflow && returnAttempt ? { 'X-Idempotency-Key': returnAttempt.key } : undefined }
     )
+    returnAttempt = undefined
     trackingNo.value = ''
     uni.showToast({ title: '回寄单号已提交', icon: 'success' })
     await load()
@@ -452,7 +485,17 @@ onShow(load)
             </text>
             <text v-if="detailClosed" class="muted meta-line">该售后单已进入终态，操作已关闭。</text>
 
-            <view v-if="detail.status === 'APPROVED' && detail.type !== 'REFUND_ONLY'" class="field-group">
+            <view v-if="workflow.length" data-testid="aftersale-timeline" class="logs">
+              <text class="field-label">售后进度</text>
+              <text v-if="detail.outboundTrackingNo" class="meta-line muted">{{ detail.outboundCarrierCode }} {{ detail.outboundTrackingNo }}</text>
+              <view v-for="(step, index) in workflow" :key="index" class="log-row">
+                <text>{{ step.label }}</text>
+                <text v-if="step.at || step.reason" class="muted">{{ step.at }} {{ step.reason }}</text>
+              </view>
+            </view>
+            <button v-if="detail.workflowStage === 'OUTBOUND_SHIPPED'" class="btn-primary" :disabled="acting" @click="confirmReceipt">确认收到售后商品</button>
+            <view v-if="detail.workflowStage === 'AWAITING_RETURN' || (detail.status === 'APPROVED' && detail.type !== 'REFUND_ONLY')" class="field-group">
+              <input v-if="detail.workflowStage === 'AWAITING_RETURN'" v-model="carrierCode" class="input" placeholder="承运商代码" />
               <text class="field-label">填写回寄物流单号</text>
               <view class="inline-form">
                 <input

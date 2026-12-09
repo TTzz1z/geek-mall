@@ -213,20 +213,20 @@ onLoad((q) => {
           <text class="bar-icon">🛒</text>
           <text class="bar-icon-txt">购物车</text>
         </view>
-        <view
-          class="bar-btn secondary"
+        <button
+          class="bar-btn secondary" :disabled="adding || !skuAvailable"
           :class="{ disabled: adding || !skuAvailable }"
           @click="addCart"
         >
           {{ adding ? '加入中…' : (isLoggedIn() ? '加入购物车' : '登录后加购') }}
-        </view>
-        <view
-          class="bar-btn primary"
+        </button>
+        <button
+          class="bar-btn primary" :disabled="!skuAvailable"
           :class="{ disabled: !skuAvailable }"
           @click="buyNow"
         >
           {{ isLoggedIn() ? '立即购买' : '登录后购买' }}
-        </view>
+        </button>
       </view>
     </template>
   </view>

@@ -144,11 +144,13 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-auth-system } }
     environment:
       MYSQL_URL: jdbc:mysql://mysql:3306/geek_system?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_SYSTEM_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_SYSTEM_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       REDIS_HOST: redis
       NACOS_ADDR: nacos:8848
       JWT_SECRET: ${JWT_SECRET:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-CHANGE_ME_INTERNAL_SERVICE_KEY}
     expose: ["9001"]
     depends_on:
       <<: *security_check_depends
@@ -172,6 +174,7 @@ services:
       MARKETING_SERVICE_URI: http://marketing:9007
       AFTERSALE_SERVICE_URI: http://aftersale:9008
       SERVICE_CENTER_URI: http://service-center:9009
+      SERVICE_CENTER_WS_URI: ws://service-center:9009
       SETTLEMENT_SERVICE_URI: http://settlement:9010
       AI_SERVICE_URI: ${AI_SERVICE_URI:-http://ai:9011}
       REDIS_HOST: redis
@@ -201,8 +204,9 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-merchant-product } }
     environment:
       PRODUCT_MYSQL_URL: jdbc:mysql://mysql:3306/geek_merchant_product?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_PRODUCT_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_PRODUCT_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
@@ -231,8 +235,9 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-inventory-fulfillment } }
     environment:
       INVENTORY_MYSQL_URL: jdbc:mysql://mysql:3306/geek_inventory?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_INVENTORY_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_INVENTORY_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
@@ -256,14 +261,17 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-trade } }
     environment:
       TRADE_MYSQL_URL: jdbc:mysql://mysql:3306/geek_trade?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_TRADE_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_TRADE_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
       PRODUCT_SERVICE_URL: http://merchant-product:9002
       INVENTORY_SERVICE_URL: http://inventory-fulfillment:9003
       MARKETING_SERVICE_URL: http://marketing:9007
+      AI_SERVICE_URL: ${AI_SERVICE_URL:-http://ai:9011}
+      ANALYTICS_ACTOR_SECRET: ${ANALYTICS_ACTOR_SECRET:-${JWT_SECRET:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}}
       MEMBER_SERVICE_URL: http://member:9006
       SETTLEMENT_SERVICE_URL: http://settlement:9010
       INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-CHANGE_ME_INTERNAL_SERVICE_KEY}
@@ -290,8 +298,9 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-member } }
     environment:
       MEMBER_MYSQL_URL: jdbc:mysql://mysql:3306/geek_member?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_MEMBER_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_MEMBER_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
@@ -317,9 +326,11 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-marketing } }
     environment:
       MARKETING_MYSQL_URL: jdbc:mysql://mysql:3306/geek_marketing?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_MARKETING_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_MARKETING_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-CHANGE_ME_INTERNAL_SERVICE_KEY}
+      ANALYTICS_ACTOR_SECRET: ${ANALYTICS_ACTOR_SECRET:-${JWT_SECRET:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
@@ -340,9 +351,11 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-aftersale-service } }
     environment:
       AFTERSALE_MYSQL_URL: jdbc:mysql://mysql:3306/geek_aftersale?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_AFTERSALE_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_AFTERSALE_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       TRADE_SERVICE_URL: http://trade:9005
+      INVENTORY_SERVICE_URL: http://inventory-fulfillment:9003
       INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-CHANGE_ME_INTERNAL_SERVICE_KEY}
       NACOS_ADDR: nacos:8848
       JWT_SECRET: ${JWT_SECRET:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
@@ -361,8 +374,13 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-service-center } }
     environment:
       SERVICE_MYSQL_URL: jdbc:mysql://mysql:3306/geek_service?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_SERVICE_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_SERVICE_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      TRADE_SERVICE_URL: http://trade:9005
+      AFTERSALE_SERVICE_URL: http://aftersale:9008
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
@@ -373,6 +391,7 @@ services:
     depends_on:
       <<: *security_check_depends
       mysql: { condition: service_healthy }
+      redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
       nacos: { condition: service_healthy }
     healthcheck:
@@ -384,8 +403,11 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-settlement } }
     environment:
       SETTLEMENT_MYSQL_URL: jdbc:mysql://mysql:3306/geek_settlement?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_SETTLEMENT_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_SETTLEMENT_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
+      TRADE_SERVICE_URL: http://trade:9005
+      MARKETING_SERVICE_URL: http://marketing:9007
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
@@ -407,13 +429,15 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-search-recommend } }
     environment:
       SEARCH_MYSQL_URL: jdbc:mysql://mysql:3306/geek_search?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_SEARCH_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_SEARCH_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-geek}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
       ELASTICSEARCH_URL: http://elasticsearch:9200
       PRODUCT_SERVICE_URL: http://merchant-product:9002
+      INVENTORY_SERVICE_URL: http://inventory-fulfillment:9003
       INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-CHANGE_ME_INTERNAL_SERVICE_KEY}
       NACOS_ADDR: nacos:8848
       JWT_SECRET: ${JWT_SECRET:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
@@ -435,8 +459,14 @@ services:
     build: { context: ./backend, dockerfile: Dockerfile, args: { MODULE: geek-ai } }
     environment:
       AI_MYSQL_URL: jdbc:mysql://mysql:3306/geek_ai?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-      MYSQL_USER: ${MYSQL_USER:-geek}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}
+      MYSQL_USER: ${MYSQL_APP_AI_USER:-${MYSQL_USER:-geek}}
+      MYSQL_PASSWORD: ${MYSQL_APP_AI_PASSWORD:-${MYSQL_PASSWORD:-CHANGE_ME_MYSQL_PASSWORD}}
+      SPRING_FLYWAY_ENABLED: ${SPRING_FLYWAY_ENABLED:-true}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-geek}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-CHANGE_ME_RABBITMQ_PASSWORD}
+      ANALYTICS_ACTOR_SECRET: ${ANALYTICS_ACTOR_SECRET:-${JWT_SECRET:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}}
       ELASTICSEARCH_URL: http://elasticsearch:9200
       TIKA_URL: http://tika:9998
       MINIO_ENDPOINT: http://minio:9000
@@ -474,6 +504,7 @@ services:
     depends_on:
       <<: *security_check_depends
       mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
       elasticsearch: { condition: service_healthy }
       minio: { condition: service_healthy }
       tika: { condition: service_started }

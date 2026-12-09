@@ -11,12 +11,8 @@ import org.springframework.stereotype.Component;
 import java.net.URI;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -31,7 +27,8 @@ public class ModelGateway {
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
-    private final HttpClient http;
+    @org.springframework.beans.factory.annotation.Autowired
+    private ModelBudgetProxy proxy = new ModelBudgetProxy(ModelBudgetProxy.Mode.APPLICATION);
     private final String primary;
     private final String fallback;
     private final boolean failPrimary;
@@ -80,7 +77,6 @@ public class ModelGateway {
                         @Value("${geek.llm.max-cost-per-conversation:1.00}") double maxCostPerConversation) {
         this.jdbc = jdbc;
         this.mapper = mapper;
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         this.primary = primary;
         this.fallback = fallback;
         this.failPrimary = failPrimary;
@@ -131,15 +127,13 @@ public class ModelGateway {
                     Map.of("role", "user", "content", userPrompt));
             var body = Map.of("model", llmModel, "messages", messages, "temperature", 0.3,"max_tokens", Math.max(64,Math.min(8192,maxOutputTokens)),
                     "stream", true, "stream_options", Map.of("include_usage", true));
-            var request = HttpRequest.newBuilder(chatEndpoint())
-                    .timeout(Duration.ofMillis(Math.max(1,Math.min(headerTimeoutMs,totalTimeoutMs)))).header("Authorization", "Bearer " + llmApiKey)
-                    .header("Content-Type", "application/json").header("Accept", "text/event-stream")
-                    .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body))).build();
-            var response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            var response = proxy.chat(chatEndpoint(), llmApiKey, body, mapper,
+                    Math.max(1, Math.min(headerTimeoutMs, totalTimeoutMs)));
             var responseBody = response.body();
+            var cancelHandle = response.cancel();
             try (var input = new DeadlineInputStream(responseBody,startedNanos,firstByteTimeoutMs,bodyIdleTimeoutMs,totalTimeoutMs);
                  var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
-                cancellation.attach(responseBody);
+                cancellation.attach(cancelHandle);
                 if (response.statusCode() != 200) throw new IllegalStateException("upstream rejected stream");
                 var answer = new StringBuilder();
                 JsonNode providerUsage = null;
@@ -155,7 +149,12 @@ public class ModelGateway {
                     }
                     JsonNode event = mapper.readTree(data);
                     if (event.hasNonNull("usage")) providerUsage = event.path("usage");
-                    String delta = event.path("choices").path(0).path("delta").path("content").asText("");
+                    JsonNode choice = event.path("choices").path(0);
+                    JsonNode dataDelta = choice.path("delta");
+                    if (dataDelta.hasNonNull("refusal") || blockedFinish(choice)) {
+                        throw new IllegalStateException("incomplete or refused upstream answer");
+                    }
+                    String delta = dataDelta.path("content").asText("");
                     if (!delta.isEmpty()) {
                         if(firstDelta) { firstDelta=false; if(telemetry!=null) telemetry.duration("first.delta",System.nanoTime()-startedNanos); }
                         if (answer.length() + delta.length() > 32_000) throw new IllegalStateException("upstream answer too long");
@@ -174,11 +173,8 @@ public class ModelGateway {
                         usage.completionTokens(), usage.estimated(), "SUCCESS", "scene=ANSWER;stream");
                 return new CompletionResult(primary, text, usage.promptTokens(), usage.completionTokens(), usage.estimated(), false);
             } finally {
-                cancellation.detach(responseBody);
+                cancellation.detach(cancelHandle);
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new CancellationException();
         } catch (Exception e) {
             cancellation.check();
             if (e instanceof CancellationException cancelled) throw cancelled;
@@ -240,7 +236,7 @@ public class ModelGateway {
     }
 
     public boolean remoteConfigured() {
-        return llmEnabled && !llmApiKey.isBlank();
+        return proxy.chatEnabled() && llmEnabled && !llmApiKey.isBlank();
     }
 
     /** Low-temperature JSON completion for planner; throws if remote LLM unavailable. */
@@ -290,16 +286,9 @@ public class ModelGateway {
             body.put("response_format", Map.of("type", "json_object"));
         }
 
-        byte[] payload = mapper.writeValueAsBytes(body);
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(chatEndpoint())
-                .timeout(Duration.ofMillis(Math.max(1,Math.min(timeoutMs,Math.min(headerTimeoutMs,totalTimeoutMs)))))
-                .header("Authorization", "Bearer " + llmApiKey)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
-                .build();
         long startedNanos=System.nanoTime();
-        var response = http.send(request,HttpResponse.BodyHandlers.ofInputStream());
+        var response = proxy.chat(chatEndpoint(), llmApiKey, body, mapper,
+                Math.max(1, Math.min(timeoutMs, Math.min(headerTimeoutMs, totalTimeoutMs))));
         String responseText;
         try (var input=new DeadlineInputStream(response.body(),startedNanos,firstByteTimeoutMs,bodyIdleTimeoutMs,
                 Math.min(timeoutMs,totalTimeoutMs))) {
@@ -309,13 +298,18 @@ public class ModelGateway {
         }
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             // Some providers reject response_format — retry once without it for planner.
-            if (jsonObject && response.statusCode() == 400) {
+            if (jsonObject && proxy.retriesAllowed() && response.statusCode() == 400) {
                 return openAiCompatibleChat(systemPrompt, userPrompt, temperature, timeoutMs, false);
             }
             throw new IllegalStateException("LLM HTTP " + response.statusCode());
         }
         JsonNode root = mapper.readTree(responseText);
-        JsonNode content = root.path("choices").path(0).path("message").path("content");
+        JsonNode choice = root.path("choices").path(0);
+        JsonNode message = choice.path("message");
+        if (message.hasNonNull("refusal") || blockedFinish(choice)) {
+            throw new IllegalStateException("incomplete or refused upstream answer");
+        }
+        JsonNode content = message.path("content");
         if (content.isMissingNode() || content.asText().isBlank()) {
             throw new IllegalStateException("LLM empty content");
         }
@@ -323,6 +317,13 @@ public class ModelGateway {
         boolean hasUsage = usage.isObject() && usage.has("prompt_tokens") && usage.has("completion_tokens");
         return new RemoteCompletion(content.asText(), usage.path("prompt_tokens").asInt(),
                 usage.path("completion_tokens").asInt(), hasUsage);
+    }
+
+    private static boolean blockedFinish(JsonNode choice) {
+        return switch (choice.path("finish_reason").asText()) {
+            case "length", "content_filter", "refusal" -> true;
+            default -> false;
+        };
     }
 
     private String localComplete() {

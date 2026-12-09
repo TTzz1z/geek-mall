@@ -1,36 +1,73 @@
-# Attach observability stack so Grafana/Prometheus/Jaeger are not "orphan" containers.
-# Usage:
-#   powershell -File scripts\observability-up.ps1
-#   powershell -File scripts\observability-up.ps1 -Down
-param([switch]$Down)
+<#
+.SYNOPSIS
+Starts the Geek Mall Compose stack with Collector, Tempo, Prometheus and Grafana.
+.DESCRIPTION
+Pass -Validate to check Compose, Collector, rules and rule tests. Pass -Down
+to stop telemetry services or -CheckCollectorLoss to restart all instrumented
+applications while the Collector is stopped, then restore the Collector.
+#>
+[CmdletBinding(DefaultParameterSetName = 'Up')]
+param(
+  [Parameter(ParameterSetName = 'Down')][switch]$Down,
+  [Parameter(ParameterSetName = 'Validate')][switch]$Validate,
+  [Parameter(ParameterSetName = 'CollectorLoss')][switch]$CheckCollectorLoss,
+  [Parameter(ParameterSetName = 'Up')][switch]$NoBuild,
+  [string]$ProjectName,
+  [string[]]$ExtraCompose = @(),
+  [switch]$DryRun,
+  [Alias('h')][switch]$Help
+)
 
 $ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent $PSScriptRoot
-Set-Location $Root
+if ($Help) {
+  Get-Help $PSCommandPath -Full
+  return
+}
 
-$files = @('-f', 'docker-compose.yml', '-f', 'docker-compose.observability.yml')
+$root = Split-Path -Parent $PSScriptRoot
+$compose = @('compose', '--project-directory', $root, '-f', (Join-Path $root 'docker-compose.yml'),
+  '-f', (Join-Path $root 'docker-compose.observability.yml'))
+if ($ProjectName) { $compose += @('--project-name', $ProjectName) }
+foreach ($file in $ExtraCompose) {
+  $compose += @('-f', [IO.Path]::GetFullPath($file))
+}
 
-$prev = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try {
-  if ($Down) {
-    & docker compose @files stop prometheus grafana jaeger blackbox 2>&1 | Out-Null
-    Write-Host 'OK observability stopped'
+$telemetry = @('otel-collector', 'tempo', 'prometheus', 'grafana', 'blackbox', 'mysql-exporter')
+$apps = @('gateway', 'auth-system', 'merchant-product', 'inventory-fulfillment', 'search-recommend',
+  'trade', 'member', 'marketing', 'aftersale', 'service-center', 'settlement', 'ai')
+
+function Invoke-Compose([string[]]$Arguments) {
+  if ($DryRun) {
+    Write-Host ('docker ' + ((($compose + $Arguments) | ForEach-Object {
+      if ($_ -match '\s') { "'$_'" } else { $_ }
+    }) -join ' '))
     return
   }
-  $out = & docker compose @files up -d --no-build prometheus grafana jaeger blackbox 2>&1
-  $code = $LASTEXITCODE
-} finally {
-  $ErrorActionPreference = $prev
-}
-if ($code -ne 0) {
-  $out | ForEach-Object { Write-Host $_ }
-  throw "observability up failed exit=$code"
+  & docker @compose @Arguments
+  if ($LASTEXITCODE -ne 0) { throw "Docker Compose $($Arguments[0]) failed (exit $LASTEXITCODE)" }
 }
 
-Write-Host 'OK observability attached (use both compose files together to avoid orphan warnings)'
-Write-Host '- Grafana:     http://localhost:3000/  (admin / geek_local_password)'
-Write-Host '- Prometheus:  http://localhost:9090/'
-Write-Host '- Jaeger:      http://localhost:16686/'
-Write-Host 'Note: later `docker compose up` without -f observability.yml will warn about orphans; re-run this script or always pass both -f files.'
-
+if ($Down) {
+  Invoke-Compose (@('stop') + $telemetry)
+} elseif ($Validate) {
+  Invoke-Compose @('config', '--quiet')
+  Invoke-Compose @('build', 'otel-collector')
+  Invoke-Compose @('run', '--rm', '--no-deps', 'otel-collector', 'validate', '--config=/etc/otelcol/config.yml')
+  $promtool = @('run', '--rm', '--no-deps', '--entrypoint', '/bin/promtool', 'prometheus')
+  Invoke-Compose ($promtool + @('check', 'config', '/etc/prometheus/prometheus.yml'))
+  Invoke-Compose ($promtool + @('test', 'rules', '/etc/prometheus/recovery-alerts.test.yml',
+    '/etc/prometheus/observability-alerts.test.yml'))
+} elseif ($CheckCollectorLoss) {
+  Invoke-Compose @('stop', 'otel-collector')
+  try {
+    Invoke-Compose (@('up', '-d', '--wait', '--wait-timeout', '240', '--no-deps', '--no-build', '--force-recreate') + $apps)
+  } finally {
+    Invoke-Compose @('up', '-d', '--wait', '--wait-timeout', '120', '--no-build', 'otel-collector')
+  }
+} else {
+  Invoke-Compose @('config', '--quiet')
+  $up = @('up', '-d', '--wait', '--wait-timeout', '360')
+  $up += if ($NoBuild) { '--no-build' } else { '--build' }
+  Invoke-Compose $up
+  if (-not $DryRun) { Invoke-Compose @('ps') }
+}

@@ -1,0 +1,17 @@
+services:
+  ai:
+    environment:
+      LLM_ENABLED: "true"
+      LLM_BASE_URL: http://ai-bench-model:8081/v1
+      LLM_API_KEY: fixture-only
+      LLM_PLANNER_ENABLED: "false"
+      LLM_REPLAN_ENABLED: "false"
+      LLM_MODEL: benchmark-fixture
+      AI_MODEL_PRIMARY: benchmark-fixture
+      AI_MODEL_FAIL_PRIMARY: "false"
+      EMBEDDING_URL: ""
+  ai-bench-model:
+    image: python:3.13.5-alpine
+    command: ["python", "-B", "/bench/fixture_server.py", "model"]
+    volumes:
+      - ${PERF_FILES_ROOT:-./perf}/fixture_server.py:/bench/fixture_server.py:ro

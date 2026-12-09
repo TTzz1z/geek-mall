@@ -68,6 +68,7 @@ public class ToolExecutor {
                 out.put("citations", cites.stream().map(HybridRagService.Citation::asMap).toList());
                 out.put("evidence", rag.buildEvidence(cites));
                 out.put("noEvidence", cites.isEmpty());
+                if (!assessment.fallbacks().isEmpty()) out.put("retrievalFallbacks", assessment.fallbacks());
                 if (assessment.missingField() != null) out.put("missingField", assessment.missingField());
                 yield out;
             }

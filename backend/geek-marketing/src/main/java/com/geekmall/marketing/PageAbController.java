@@ -7,6 +7,8 @@ import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.domain.DistributedId;
 import com.geekmall.common.security.AuthPrincipal;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.HttpHeaders;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -26,6 +28,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.*;
 
 @RestController
@@ -38,9 +41,12 @@ class PageAbController {
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
 
-    PageAbController(JdbcTemplate jdbc, ObjectMapper mapper) {
+    private final AbExposureService exposures;
+
+    PageAbController(JdbcTemplate jdbc, ObjectMapper mapper, AbExposureService exposures) {
         this.jdbc = jdbc;
         this.mapper = mapper;
+        this.exposures = exposures;
     }
 
     ApiResponse<Map<String, Object>> publishedPage(String pageCode, HttpServletRequest r) {
@@ -174,14 +180,20 @@ class PageAbController {
 
     @GetMapping("/marketing/ab/{experimentCode}")
     ApiResponse<Map<String, Object>> assign(@PathVariable String experimentCode,
-                                            @RequestParam(required = false) String userKey,
                                             @AuthenticationPrincipal AuthPrincipal p,
-                                            HttpServletRequest r) {
+                                            HttpServletRequest r, HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        return assign(experimentCode, r, exposures.actor(p, r, response));
+    }
+
+    private ApiResponse<Map<String, Object>> assign(String experimentCode, HttpServletRequest r,
+                                                     AbExposureService.Actor actor) {
         var exps = jdbc.query("""
-                SELECT id, status, traffic_percent, attribution_window_hours, exposure_denominator, conversion_denominator
+                SELECT id, experiment_code, status, traffic_percent, attribution_window_hours, exposure_denominator, conversion_denominator
                 FROM ab_experiment WHERE experiment_code=?
                 """, (rs, n) -> new ExperimentMeta(
                 rs.getLong("id"),
+                rs.getString("experiment_code"),
                 rs.getString("status"),
                 rs.getInt("traffic_percent"),
                 rs.getInt("attribution_window_hours"),
@@ -192,34 +204,44 @@ class PageAbController {
             throw new BusinessException("MK40412", "实验未运行");
         }
         ExperimentMeta exp = exps.getFirst();
-        String key = resolveVisitorKey(userKey, p, r);
+        experimentCode = exp.code();
+        String key = actor.key();
 
         if (!isEligibleForTraffic(exp.id(), key, exp.trafficPercent())) {
             return ok(unassignedPayload(experimentCode, exp), r);
         }
 
-        var existing = jdbc.query(
-                "SELECT variant_code FROM ab_assignment WHERE experiment_id=? AND user_key=?",
-                (rs, n) -> rs.getString("variant_code"), exp.id(), key);
-        if (!existing.isEmpty()) {
-            return ok(variantPayload(experimentCode, existing.getFirst(), exp), r);
-        }
+        String session = AbExposureService.session(r);
+        Assignment assignment = findAssignment(exp.id(), key);
+        String variant = assignment == null ? pickVariant(exp.id(), key) : assignment.variant();
+        Map<String, Object> config = variantConfig(exp, variant);
+        String page = config.get("pageCode") instanceof String pageCode && !pageCode.isBlank()
+                ? pageCode : DEFAULT_PAGE_CODE;
+        Integer version = jdbc.query("""
+                SELECT version_no FROM cms_page_version WHERE page_code=? AND status='PUBLISHED'
+                ORDER BY version_no DESC LIMIT 1
+                """, rs -> rs.next() ? rs.getInt(1) : null, page);
+        if (version == null) return ok(unassignedPayload(experimentCode, exp), r);
 
-        String variant = pickVariant(exp.id(), key);
-        try {
-            jdbc.update("""
-                    INSERT INTO ab_assignment(id,experiment_id,user_key,variant_code,assigned_at)
-                    VALUES(?,?,?,?,?)
-                    """, DistributedId.next(), exp.id(), key, variant, Timestamp.from(Instant.now()));
-        } catch (DuplicateKeyException dup) {
-            var raced = jdbc.query(
-                    "SELECT variant_code FROM ab_assignment WHERE experiment_id=? AND user_key=?",
-                    (rs, n) -> rs.getString("variant_code"), exp.id(), key);
-            if (!raced.isEmpty()) {
-                variant = raced.getFirst();
+        if (assignment == null) {
+            assignment = new Assignment(DistributedId.next(), variant);
+            Instant now = Instant.now();
+            try {
+                jdbc.update("""
+                        INSERT INTO ab_assignment(id,experiment_id,user_key,variant_code,assigned_at,assigned_utc_date)
+                        VALUES(?,?,?,?,?,?)
+                        """, assignment.id(), exp.id(), key, variant, Timestamp.from(now), now.atOffset(ZoneOffset.UTC).toLocalDate());
+            } catch (DuplicateKeyException duplicate) {
+                // A concurrent assignment owns the variant, even if weights changed in between.
+                Assignment winner = findAssignment(exp.id(), key);
+                if (winner == null) throw duplicate;
+                return assign(experimentCode, r, actor);
             }
         }
-        return ok(variantPayload(experimentCode, variant, exp), r);
+        Map<String, Object> data = variantPayload(experimentCode, variant, exp, config);
+        exposures.addProof(data, assignment.id(), actor, session,
+                experimentCode, variant, page, version.toString());
+        return ok(data, r);
     }
 
     @PostMapping("/admin/marketing/ab")
@@ -319,17 +341,28 @@ class PageAbController {
         return page;
     }
 
-    private Map<String, Object> variantPayload(String code, String variant, ExperimentMeta exp) {
+    private Assignment findAssignment(long experimentId, String actor) {
+        return jdbc.query("SELECT id,variant_code FROM ab_assignment WHERE experiment_id=? AND user_key=?",
+                rs -> rs.next() ? new Assignment(rs.getLong("id"), rs.getString("variant_code")) : null,
+                experimentId, actor);
+    }
+
+    private Map<String, Object> variantConfig(ExperimentMeta exp, String variant) {
         var rows = jdbc.query(
                 "SELECT config_json FROM ab_variant WHERE experiment_id=? AND variant_code=?",
                 (rs, n) -> rs.getString("config_json"), exp.id(), variant);
-        Map<String, Object> config = Map.of();
         if (!rows.isEmpty()) {
             try {
-                config = mapper.readValue(rows.getFirst(), new TypeReference<>() {});
-            } catch (Exception ignored) {
+                Map<String, Object> config = mapper.readValue(rows.getFirst(), new TypeReference<>() {});
+                if (config != null) return config;
+            } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
             }
         }
+        return Map.of();
+    }
+
+    private Map<String, Object> variantPayload(String code, String variant, ExperimentMeta exp,
+                                               Map<String, Object> config) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("experimentCode", code);
         data.put("assigned", true);
@@ -409,12 +442,6 @@ class PageAbController {
         }
     }
 
-    private static String resolveVisitorKey(String userKey, AuthPrincipal p, HttpServletRequest r) {
-        if (userKey != null && !userKey.isBlank()) return userKey.trim();
-        if (p != null) return String.valueOf(p.userId());
-        String addr = r.getRemoteAddr();
-        return (addr != null && !addr.isBlank()) ? addr : "anonymous";
-    }
 
     private static String normalizeClient(String client) {
         if (client == null || client.isBlank()) return "PC";
@@ -447,9 +474,10 @@ class PageAbController {
         return ApiResponse.success(d, String.valueOf(r.getAttribute("requestId")));
     }
 
-    private record ExperimentMeta(long id, String status, int trafficPercent, int attributionWindowHours,
+    private record ExperimentMeta(long id, String code, String status, int trafficPercent, int attributionWindowHours,
                                   String exposureDenominator, String conversionDenominator) {}
     private record VariantWeight(String code, int weight) {}
+    private record Assignment(long id, String variant) {}
 
     record PageBody(@NotBlank String title, @NotNull List<Map<String, Object>> blocks) {}
     record ExperimentBody(@NotBlank String experimentCode, @NotBlank String name, Integer trafficPercent,

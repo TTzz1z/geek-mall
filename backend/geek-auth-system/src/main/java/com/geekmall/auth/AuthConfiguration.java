@@ -2,8 +2,10 @@ package com.geekmall.auth;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.geekmall.common.api.ApiResponse;
+import com.geekmall.common.security.InternalServiceAccess;
 import com.geekmall.common.security.JwtService;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -22,6 +24,16 @@ class AuthConfiguration {
     @Bean
     JwtService jwtService(AuthProperties properties) {
         return new JwtService(properties.jwtSecret(), properties.issuer());
+    }
+
+    @Bean
+    InternalServiceAccess.Verifier internalAccess(
+            @Value("${geek.internal-key}") String key,
+            @Value("${geek.security.reject-placeholder-internal-key:false}") boolean sharedDeployment) {
+        if (sharedDeployment) {
+            InternalServiceAccess.requireConfiguredNonPlaceholder(key);
+        }
+        return InternalServiceAccess.verifier(key);
     }
 
     @Bean

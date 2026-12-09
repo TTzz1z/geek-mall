@@ -4,7 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.domain.DistributedId;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -12,6 +15,7 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** MySQL session ownership serializes a conversation and is released on process death. */
@@ -22,7 +26,19 @@ class TurnStore {
     private final ThreadLocal<Execution> current = new ThreadLocal<>();
     private final java.util.concurrent.Semaphore ownershipSlots;
 
+    private final TransactionTemplate transaction;
+    private final TurnAttribution attribution;
+
     TurnStore(JdbcTemplate jdbc, ObjectMapper mapper) {
+        this(jdbc, mapper, null);
+    }
+
+    @Autowired
+    TurnStore(JdbcTemplate jdbc, ObjectMapper mapper, TurnAttribution attribution) {
+        this.attribution = attribution;
+        var dataSource = jdbc.getDataSource();
+        this.transaction = dataSource == null ? null
+                : new TransactionTemplate(new DataSourceTransactionManager(dataSource));
         this.jdbc = jdbc;
         this.mapper = mapper;
         int poolSize = jdbc.getDataSource() instanceof com.zaxxer.hikari.HikariDataSource pool
@@ -34,6 +50,11 @@ class TurnStore {
 
     Map<String, Object> accept(Map<String, Object> conversation, long userId, String requestId,
                                String message, String scene) {
+        return accept(conversation, userId, requestId, message, scene, null);
+    }
+
+    Map<String, Object> accept(Map<String, Object> conversation, long userId, String requestId,
+                               String message, String scene, String analyticsSession) {
         String key = requestId == null || requestId.isBlank() ? UUID.randomUUID().toString() : requestId;
         if (key.length() > 100 || !key.matches("[A-Za-z0-9._:-]+")) {
             throw new BusinessException("AI40014", "requestId 格式无效");
@@ -45,11 +66,17 @@ class TurnStore {
         } catch (Exception error) {
             throw new IllegalStateException(error);
         }
-        jdbc.update("""
-                INSERT INTO ai_turn(id,conversation_id,user_id,request_id,request_digest,status,user_message_id,assistant_message_id,context_json)
-                VALUES(?,?,?,?,?,'ACCEPTED',?,?,?) ON DUPLICATE KEY UPDATE id=id
-                """, UUID.randomUUID().toString(), conversation.get("id"), userId, key, digest,
-                DistributedId.next(), DistributedId.next(), json(conversation));
+        var args = new ArrayList<Object>(List.of(UUID.randomUUID().toString(), conversation.get("id"), userId,
+                key, digest, DistributedId.next(), DistributedId.next(), json(conversation)));
+        String columns = "id,conversation_id,user_id,request_id,request_digest,status,user_message_id,assistant_message_id,context_json";
+        String values = "?,?,?,?,?,'ACCEPTED',?,?,?";
+        if (attribution != null) {
+            columns += ",analytics_session_key";
+            values += ",?";
+            args.add(TurnAttribution.sessionKey(analyticsSession));
+        }
+        jdbc.update("INSERT INTO ai_turn(" + columns + ") VALUES(" + values + ") ON DUPLICATE KEY UPDATE id=id",
+                args.toArray());
         var row = jdbc.queryForMap("SELECT * FROM ai_turn WHERE user_id=? AND conversation_id=? AND request_id=?",
                 userId, conversation.get("id"), key);
         if (!digest.equals(row.get("request_digest"))) {
@@ -59,15 +86,21 @@ class TurnStore {
     }
 
     Map<String, Object> execute(Map<String, Object> accepted, Supplier<Map<String, Object>> action) {
+        return execute(accepted, action, result -> {});
+    }
+
+    Map<String, Object> execute(Map<String, Object> accepted, Supplier<Map<String, Object>> action,
+                                Consumer<Map<String, Object>> beforeCommit) {
         if (!ownershipSlots.tryAcquire()) throw new BusinessException("AI50314","AI 执行繁忙，请稍后重试");
         try {
-            return executeOwned(accepted,action);
+            return executeOwned(accepted, action, beforeCommit);
         } finally {
             ownershipSlots.release();
         }
     }
 
-    private Map<String, Object> executeOwned(Map<String, Object> accepted, Supplier<Map<String, Object>> action) {
+    private Map<String, Object> executeOwned(Map<String, Object> accepted, Supplier<Map<String, Object>> action,
+                                             Consumer<Map<String, Object>> beforeCommit) {
         String turnId = String.valueOf(accepted.get("id"));
         String lockName = "ai-conversation:" + accepted.get("conversation_id");
         try (Connection connection = Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
@@ -105,8 +138,19 @@ class TurnStore {
                     result.put("turnId", turnId);
                     result.put("requestId", row.get("request_id"));
                     result.putIfAbsent("status", "COMPLETED");
-                    jdbc.update("UPDATE ai_turn SET status=?,result_json=?,updated_at=CURRENT_TIMESTAMP(6) WHERE id=?",
-                            "CANCELLED".equals(result.get("status")) ? "CANCELLED" : "COMPLETED", json(result), turnId);
+                    var execution = current.get();
+                    Runnable commit = () -> {
+                        execution.commit.run();
+                        jdbc.update("UPDATE ai_turn SET status=?,result_json=?,updated_at=CURRENT_TIMESTAMP(6) WHERE id=?",
+                                "CANCELLED".equals(result.get("status")) ? "CANCELLED" : "COMPLETED", json(result), turnId);
+                        if (execution.attributedConversation != null && attribution != null) {
+                            attribution.completed(turnId, execution.attributedConversation,
+                                    ((Number) row.get("user_id")).longValue(), (String) row.get("analytics_session_key"));
+                        }
+                        beforeCommit.accept(result);
+                    };
+                    if (transaction == null) commit.run();
+                    else transaction.executeWithoutResult(status -> commit.run());
                     return result;
                 } catch (RuntimeException error) {
                     checkOwnership();
@@ -173,6 +217,16 @@ class TurnStore {
             }
         } catch (SQLException error) {
             throw new IllegalStateException("Turn ownership lost", error);
+        }
+    }
+
+    void stageFinalAnswer(Runnable persist, String attributedConversation) {
+        var execution = current.get();
+        if (execution == null) {
+            persist.run();
+        } else {
+            execution.commit = persist;
+            execution.attributedConversation = attributedConversation;
         }
     }
 
@@ -250,6 +304,8 @@ class TurnStore {
         final Connection connection;
         final String lockName;
         int next;
+        Runnable commit = () -> {};
+        String attributedConversation;
 
         Execution(String id, Map<String, Object> row, Connection connection, String lockName) {
             this.id = id;

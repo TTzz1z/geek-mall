@@ -163,7 +163,7 @@ class OrderService {
         String orderNo = "GM" + orderId;
         insertIdempotency(key, userId, requestHash, orderNo);
         markSnapshotConsumed(snapshot.get("id"), orderNo);
-        insertOrder(orderId, orderNo, userId, payload, request.checkoutToken());
+        insertOrder(orderId, orderNo, userId, payload, request.checkoutToken(), snapshot);
 
         Map<Long, Long> subIdsByShop = insertSubOrders(orderId, orderNo, payload, request.remarkByShop());
         insertOrderItems(orderId, payload.items(), subIdsByShop);
@@ -178,7 +178,8 @@ class OrderService {
 
     private Map<String, Object> lockAndValidateSnapshot(long userId, OrderController.CreateOrder request) {
         Map<String, Object> snapshot = jdbc.queryForMap("""
-                SELECT id, snapshot_json, status, result_order_no, expires_at
+                SELECT id, snapshot_json, status, result_order_no, expires_at,
+                       preview_id, actor_key, session_key, ai_turn_id, exposure_id
                 FROM trade_checkout_snapshot
                 WHERE checkout_token=? AND user_id=?
                 FOR UPDATE
@@ -198,15 +199,20 @@ class OrderService {
                 """, orderNo, snapshotId);
     }
 
-    private void insertOrder(long orderId, String orderNo, long userId, CheckoutPayload payload, String checkoutToken) {
+    private void insertOrder(long orderId, String orderNo, long userId, CheckoutPayload payload, String checkoutToken,
+                             Map<String, Object> snapshot) {
         jdbc.update("""
                 INSERT INTO trade_order(
                     id, order_no, user_id, total_amount, discount_amount, freight_amount,
-                    payable_amount, status, checkout_token, inventory_status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RESERVING', ?, 'RESERVING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    payable_amount, status, checkout_token, inventory_status, created_at, updated_at,
+                    preview_id, actor_key, session_key, ai_turn_id, exposure_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RESERVING', ?, 'RESERVING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                          ?, ?, ?, ?, ?)
                 """,
                 orderId, orderNo, userId, payload.totalAmount(), payload.discountAmount(),
-                payload.freightAmount(), payload.payableAmount(), checkoutToken);
+                payload.freightAmount(), payload.payableAmount(), checkoutToken, snapshot.get("preview_id"),
+                snapshot.get("actor_key"), snapshot.get("session_key"), snapshot.get("ai_turn_id"),
+                snapshot.get("exposure_id"));
     }
 
     private Map<Long, Long> insertSubOrders(

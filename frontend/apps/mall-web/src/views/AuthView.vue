@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
-import { ApiClient } from '@geek-mall/api-client'
+import { mallApi as api, tokenStore } from '../api'
 import type { TokenPair } from '@geek-mall/api-types'
 import { tradeApi } from '../api/trade'
 import { clearGuestCart, readGuestCart } from '../guest-cart'
@@ -25,19 +25,6 @@ const reasonText = computed(() => {
   return ''
 })
 
-const tokenStore = {
-  getAccessToken: () => localStorage.getItem('geek.accessToken'),
-  getRefreshToken: () => localStorage.getItem('geek.refreshToken'),
-  setTokens: (tokens: TokenPair) => {
-    localStorage.setItem('geek.accessToken', tokens.accessToken)
-    localStorage.setItem('geek.refreshToken', tokens.refreshToken)
-  },
-  clear: () => {
-    localStorage.removeItem('geek.accessToken')
-    localStorage.removeItem('geek.refreshToken')
-  }
-}
-const api = new ApiClient(import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080', tokenStore)
 
 watch(mode, () => {
   error.value = ''

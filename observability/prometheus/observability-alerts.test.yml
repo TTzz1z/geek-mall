@@ -1,0 +1,52 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'up{job="spring-actuator",service="trade"}'
+        values: '1 0 0 0 0 1'
+      - series: 'hikaricp_connections_pending{service="trade",pool="HikariPool-1"}'
+        values: '0 2 2 2 2 0'
+      - series: 'hikaricp_connections_pending{service="member",pool="HikariPool-1"}'
+        values: '2+0x5'
+      - series: 'rabbitmq_detailed_queue_messages_ready{queue="trade.q",vhost="/"}'
+        values: '101+0x4 100'
+      - series: 'mysql_global_status_innodb_row_lock_current_waits{instance="mysql-exporter:9104"}'
+        values: '0 1 1 1 1 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ApplicationScrapeDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ApplicationScrapeDown
+        exp_alerts:
+          - exp_labels: {job: spring-actuator, service: trade, severity: warning}
+            exp_annotations: {summary: "Application metrics scrape unavailable"}
+      - eval_time: 2m
+        alertname: TradeHikariPending
+        exp_alerts:
+          - exp_labels: {service: trade, pool: HikariPool-1, severity: warning}
+            exp_annotations: {summary: "Trade requests are waiting for a database connection"}
+      - eval_time: 2m
+        alertname: RabbitQueueBacklog
+        exp_alerts:
+          - exp_labels: {queue: trade.q, vhost: /, severity: warning}
+            exp_annotations: {summary: "RabbitMQ queue has more than 100 ready messages"}
+      - eval_time: 2m
+        alertname: MySQLRowLockContention
+        exp_alerts:
+          - exp_labels: {instance: "mysql-exporter:9104", severity: warning}
+            exp_annotations: {summary: "MySQL transactions are waiting for row locks"}
+      - eval_time: 2m30s
+        alertname: ApplicationScrapeDown
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: TradeHikariPending
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: RabbitQueueBacklog
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: MySQLRowLockContention
+        exp_alerts: []

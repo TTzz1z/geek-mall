@@ -50,11 +50,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class ServiceCenterConsistencyTest {
     private static final String INTERNAL_KEY = "test-internal-key";
     private static final AuthPrincipal BUYER_1 =
-            new AuthPrincipal(101L, "buyer_1", "MEMBER", null, null, Set.of("USER"), Set.of());
+            new AuthPrincipal(101L, "buyer_1", "USER", null, null, Set.of("USER"), Set.of());
     private static final AuthPrincipal BUYER_2 =
-            new AuthPrincipal(102L, "buyer_2", "MEMBER", null, null, Set.of("USER"), Set.of());
+            new AuthPrincipal(102L, "buyer_2", "USER", null, null, Set.of("USER"), Set.of());
     private static final AuthPrincipal CS_STAFF =
             new AuthPrincipal(900L, "cs_staff", "BACKOFFICE", null, null, Set.of("CS_AGENT", "SYSTEM_ADMIN"), Set.of());
+
+    private static final AuthPrincipal AGENT_1 =
+            new AuthPrincipal(1, "agent_1", "BACKOFFICE", null, null, Set.of("CS_AGENT"), Set.of());
+    private static final AuthPrincipal AGENT_2 =
+            new AuthPrincipal(2, "agent_2", "BACKOFFICE", null, null, Set.of("CS_AGENT"), Set.of());
 
     private JdbcTemplate jdbc;
     private ObjectMapper mapper;
@@ -63,10 +68,13 @@ class ServiceCenterConsistencyTest {
     private HttpServer mockUpstream;
     private final AtomicReference<AuthPrincipal> principalRef = new AtomicReference<>(BUYER_1);
     private final AtomicReference<String> tradeResponse = new AtomicReference<>(
-            "{\"code\":\"0\",\"data\":{\"orderNo\":\"ORD-7001\",\"status\":\"PAID\",\"payableAmount\":\"199.00\"}}");
+            "{\"code\":\"0\",\"data\":{\"orderNo\":\"ORD-7001\",\"buyerId\":101,\"status\":\"PAID\",\"subOrders\":[]}}");
     private final AtomicReference<Integer> tradeHttpStatus = new AtomicReference<>(200);
+    private final AtomicReference<String> lastTradeRequest = new AtomicReference<>();
+    private final AtomicReference<String> lastAfterRequest = new AtomicReference<>();
+    private final AtomicInteger tradeRequests = new AtomicInteger();
     private final AtomicReference<String> aftersaleResponse = new AtomicReference<>(
-            "{\"code\":\"0\",\"data\":{\"orderNo\":\"ORD-7001\",\"aftersaleNo\":\"AS-7001\",\"status\":\"RETURNING\",\"type\":\"RETURN_REFUND\"}}");
+            "{\"code\":\"0\",\"data\":{\"orderNo\":\"ORD-7001\",\"buyerId\":101,\"cases\":[{\"aftersaleNo\":\"AS-7001\",\"status\":\"RETURNING\",\"type\":\"RETURN_REFUND\"}],\"truncated\":false}}");
     private final AtomicReference<Integer> aftersaleHttpStatus = new AtomicReference<>(200);
 
     @BeforeEach
@@ -87,6 +95,8 @@ class ServiceCenterConsistencyTest {
 
         mockUpstream = HttpServer.create(new InetSocketAddress(0), 0);
         mockUpstream.createContext("/api/v1/internal/trade/orders/", exchange -> {
+            tradeRequests.incrementAndGet();
+            lastTradeRequest.set(exchange.getRequestURI() + " " + exchange.getRequestHeaders().getFirst("X-Internal-Key"));
             byte[] body = tradeResponse.get().getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(tradeHttpStatus.get(), body.length);
@@ -95,6 +105,7 @@ class ServiceCenterConsistencyTest {
             }
         });
         mockUpstream.createContext("/api/v1/internal/aftersales/lookup", exchange -> {
+            lastAfterRequest.set(exchange.getRequestURI() + " " + exchange.getRequestHeaders().getFirst("X-Internal-Key"));
             byte[] body = aftersaleResponse.get().getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(aftersaleHttpStatus.get(), body.length);
@@ -451,5 +462,158 @@ class ServiceCenterConsistencyTest {
                         .param("ticketNo", "TK-SLA-7001"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].traceStatus").value("RESOLVED"));
+    }
+    @Test
+    void chatUsesOwnerAndAssignedAgentPredicateWithReplayAndCursor() throws Exception {
+        jdbc.update("INSERT INTO service_agent(id,user_id,display_name,skill_group_id,status,max_sessions,active_sessions) VALUES(91102,2,'B',91001,'ONLINE',1,0)");
+        String session = mapper.readTree(mockMvc.perform(post("/api/v1/service/sessions")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("sessionNo").asText();
+        String path = "/api/v1/service/sessions/" + session;
+        String messages = path + "/messages";
+        String firstId = mapper.readTree(mockMvc.perform(post(messages).header("X-Idempotency-Key", "same")
+                .contentType(MediaType.APPLICATION_JSON).content("{\"content\":\"first\"}")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("messageId").asText();
+        mockMvc.perform(post(messages).header("X-Idempotency-Key", "same")
+                .contentType(MediaType.APPLICATION_JSON).content("{\"content\":\"first\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.messageId").value(firstId));
+        mockMvc.perform(post(messages).header("X-Idempotency-Key", "same")
+                .contentType(MediaType.APPLICATION_JSON).content("{\"content\":\"changed\"}"))
+                .andExpect(status().isConflict());
+
+        for (var unauthorized : List.of(BUYER_2, AGENT_2,
+                new AuthPrincipal(101, "wrong_audience", "BACKOFFICE", null, null, Set.of("USER"), Set.of()))) {
+            principalRef.set(unauthorized);
+            mockMvc.perform(get(path)).andExpect(status().isForbidden());
+            mockMvc.perform(get(messages)).andExpect(status().isForbidden());
+            mockMvc.perform(post(messages).contentType(MediaType.APPLICATION_JSON).content("{\"content\":\"no\"}"))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(post(path + "/close")).andExpect(status().isForbidden());
+        }
+        principalRef.set(AGENT_1);
+        mockMvc.perform(post(messages).header("X-Idempotency-Key", "same")
+                .contentType(MediaType.APPLICATION_JSON).content("{\"content\":\"agent reply\"}"))
+                .andExpect(status().isOk());
+        mockMvc.perform(get(messages).param("afterMessageId", firstId)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].senderId").value(1))
+                .andExpect(jsonPath("$.data[0].content").value("agent reply"));
+
+        mockMvc.perform(post(path + "/transfer").param("targetAgentId", "91102")).andExpect(status().isOk());
+        mockMvc.perform(get(messages)).andExpect(status().isForbidden());
+        mockMvc.perform(post(path + "/reopen")).andExpect(status().isForbidden());
+        principalRef.set(AGENT_2);
+        mockMvc.perform(get(messages)).andExpect(status().isOk());
+
+        principalRef.set(CS_STAFF);
+        mockMvc.perform(get(messages)).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM service_access_audit WHERE action='CHAT_HISTORY' AND operator_id=900",
+                Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void twoAgentsCannotBothClaimTheSameQueuedSession() throws Exception {
+        jdbc.update("UPDATE service_agent SET status='OFFLINE'");
+        jdbc.update("INSERT INTO service_agent(id,user_id,display_name,skill_group_id,status,max_sessions,active_sessions) VALUES(91102,2,'B',91001,'OFFLINE',1,0)");
+        String session = mapper.readTree(mockMvc.perform(post("/api/v1/service/sessions")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("sessionNo").asText();
+        jdbc.update("UPDATE service_agent SET status='ONLINE'");
+        var txManager = new DataSourceTransactionManager(jdbc.getDataSource());
+        var controller = new ServiceCenterController(jdbc, mapper, txManager, slaService,
+                new OrderAftersaleLookupClient("", "", INTERNAL_KEY), INTERNAL_KEY);
+        var start = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(() -> claim(controller, session, AGENT_1, start));
+            var second = executor.submit(() -> claim(controller, session, AGENT_2, start));
+            start.countDown();
+            assertThat(List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder("ASSIGNED", "SC40301");
+        }
+        assertThat(jdbc.queryForObject("SELECT SUM(active_sessions) FROM service_agent", Integer.class)).isEqualTo(1);
+    }
+
+    private static String claim(ServiceCenterController controller, String session, AuthPrincipal agent, CountDownLatch start)
+            throws InterruptedException {
+        start.await(3, TimeUnit.SECONDS);
+        try {
+            return String.valueOf(controller.assignSession(session, null, null, null, agent,
+                    new org.springframework.mock.web.MockHttpServletRequest()).data().get("status"));
+        } catch (com.geekmall.common.api.BusinessException e) {
+            return e.code();
+        }
+    }
+
+    @Test
+    void concurrentIdempotentSendsAppendOnce() throws Exception {
+        String session = mapper.readTree(mockMvc.perform(post("/api/v1/service/sessions")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("sessionNo").asText();
+        var start = new CountDownLatch(1);
+        java.util.concurrent.Callable<String> send = () -> {
+            start.await(3, TimeUnit.SECONDS);
+            return mapper.readTree(mockMvc.perform(post("/api/v1/service/sessions/{no}/messages", session)
+                    .header("X-Idempotency-Key", "race").contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"content\":\"once\"}")).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString()).path("data").path("messageId").asText();
+        };
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(send);
+            var second = executor.submit(send);
+            start.countDown();
+            assertThat(first.get(5, TimeUnit.SECONDS)).isEqualTo(second.get(5, TimeUnit.SECONDS));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM service_message WHERE sender_id=101",
+                Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void supportLookupMapsReadTimeoutToDependencyError() {
+        mockUpstream.createContext("/api/v1/internal/trade/orders/SLOW/support", exchange -> {
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        String baseUrl = "http://127.0.0.1:" + mockUpstream.getAddress().getPort();
+        var result = new OrderAftersaleLookupClient(baseUrl, "", INTERNAL_KEY).lookupOrder("SLOW", 101);
+        assertThat(result.lookupStatus()).isEqualTo("DEPENDENCY_ERROR");
+    }
+
+    @Test
+    void supportLookupScopesFallbackAndDistinguishesTypedErrors() throws Exception {
+        principalRef.set(CS_STAFF);
+        String path = "/api/v1/admin/service/case-lookup";
+        for (long buyer : List.of(101L, 102L)) {
+            mockMvc.perform(post("/api/v1/internal/service/aftersale-stages")
+                    .header("X-Internal-Key", INTERNAL_KEY).contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                            {"orderNo":"ORD-7001","aftersaleNo":"AS-%d","userId":%d,
+                             "orderStatus":"PAID","aftersaleStage":"RECEIVED"}
+                            """.formatted(buyer, buyer))).andExpect(status().isOk());
+        }
+        mockMvc.perform(get(path).param("orderNo", "ORD-7001")).andExpect(status().isConflict());
+        tradeHttpStatus.set(404);
+        tradeResponse.set("{\"code\":\"TR40404\",\"message\":\"order missing\"}");
+        aftersaleHttpStatus.set(404);
+        aftersaleResponse.set("{\"status\":404,\"error\":\"Not Found\"}");
+        mockMvc.perform(get(path).param("orderNo", "ORD-7001").param("userId", "101"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.tradeLookupStatus").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.data.aftersaleLookupStatus").value("DEPENDENCY_ERROR"))
+                .andExpect(jsonPath("$.data.aftersaleStages.length()").value(1))
+                .andExpect(jsonPath("$.data.aftersaleStages[0].userId").value(101));
+        assertThat(lastTradeRequest.get()).isEqualTo("/api/v1/internal/trade/orders/ORD-7001/support?buyerId=101 " + INTERNAL_KEY);
+        assertThat(lastAfterRequest.get()).isEqualTo("/api/v1/internal/aftersales/lookup?buyerId=101&orderNo=ORD-7001 " + INTERNAL_KEY);
+
+        int calls = tradeRequests.get();
+        aftersaleHttpStatus.set(409);
+        mockMvc.perform(get(path).param("orderNo", "ORD-7001").param("aftersaleNo", "WRONG").param("userId", "101"))
+                .andExpect(status().isConflict());
+        assertThat(tradeRequests.get()).isEqualTo(calls);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM service_access_audit WHERE action='CASE_LOOKUP' AND buyer_id=101",
+                Integer.class)).isEqualTo(2);
+        assertThat(new OrderAftersaleLookupClient("", "", INTERNAL_KEY).lookupOrder("ORD", 101).lookupStatus())
+                .isEqualTo("UNCONFIGURED");
     }
 }

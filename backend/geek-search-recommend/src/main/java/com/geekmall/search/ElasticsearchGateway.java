@@ -182,6 +182,9 @@ class ElasticsearchGateway {
             String keyword = String.valueOf(params.getOrDefault("keyword", "")).trim();
             List<Object> filters = new ArrayList<>();
             filters.add(Map.of("term", Map.of("saleStatus", "ON_SALE")));
+            if (params.get("personalizedIds") instanceof List<?> ids) {
+                filters.add(Map.of("ids", Map.of("values", ids)));
+            }
             if (params.get("categoryId") != null) {
                 filters.add(Map.of("term", Map.of("categoryId", params.get("categoryId"))));
             }
@@ -205,6 +208,9 @@ class ElasticsearchGateway {
                             "fuzziness", "AUTO"));
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("query", Map.of("bool", Map.of("must", must, "filter", filters)));
+            if (Boolean.TRUE.equals(params.get("trackTotal"))) {
+                body.put("track_total_hits", true);
+            }
             int page = ((Number) params.getOrDefault("page", 1)).intValue();
             int size = ((Number) params.getOrDefault("pageSize", 20)).intValue();
             body.put("from", (page - 1) * size);

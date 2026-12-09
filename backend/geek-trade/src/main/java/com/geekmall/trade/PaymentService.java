@@ -250,8 +250,11 @@ class PaymentService {
                     INSERT INTO trade_order_log(id,order_id,from_status,to_status,operator_type,operator_id,detail,created_at)
                     VALUES(?,?, 'PENDING_PAYMENT','PAID','PAYMENT',0,?,CURRENT_TIMESTAMP)
                     """, DistributedId.next(), order.get("id"), body.channelTradeNo());
-            events.append("PAYMENT", body.paymentNo(), "payment.payment.succeeded.v1",
+            Map<String, Object> eventPayload = new java.util.LinkedHashMap<>(
                     Map.of("paymentNo", body.paymentNo(), "orderNo", orderNo, "amount", body.amount(), "channel", channel));
+            CheckoutAttribution attribution = CheckoutAttribution.from(order);
+            if (attribution != null) eventPayload.put("attribution", attribution.eventPayload());
+            events.append("PAYMENT", body.paymentNo(), "payment.payment.succeeded.v1", eventPayload);
             tasks.enqueue("DEDUCT_STOCK", orderNo);
             tasks.enqueue("SETTLE_ASSETS", orderNo);
             tasks.enqueue("CREATE_FULFILLMENT", orderNo);

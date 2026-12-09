@@ -104,6 +104,11 @@ class AftersaleRefundLedgerTest {
                     created_at TIMESTAMP(3) NOT NULL
                 )
                 """);
+        org.springframework.jdbc.datasource.init.ResourceDatabasePopulator migration =
+                new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                        new org.springframework.core.io.ClassPathResource("db/migration/V4__round2_exchange_repair_workflow.sql"));
+        migration.execute(dataSource);
+
         PlatformTransactionManager txManager = new DataSourceTransactionManager(dataSource);
         mapper = new ObjectMapper();
 

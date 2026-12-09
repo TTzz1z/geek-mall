@@ -74,4 +74,34 @@
 | **已实现 / Implemented** | - 购物车与 `BUY_NOW` 直买报价、乱序防错与幂等模拟支付<br>- 跨店多仓 `(merchantId, warehouseId)` 履约、部分发货与仓审退货归属校验<br>- 原生售后视图、按分守恒部分退款、结算幂等冲抵与 `LIVE`/`SEED` 指标隔离<br>- ES ID 对账与别名原子切换、MySQL 事务秒杀、A/B 流量门槛分流、客服原子容量与 SLA<br>- 管理端 `HttpOnly` Cookie + CSRF 会话、刷新轮换/撤销、网关阻断 `/internal/`、11 库最小权限脚本<br>- 商家子单万级稳定分页（`maxSqlPerPage=3`）、53 位 JS 安全 `DistributedId`、7 进程故障恢复与 4 端 Chromium E2E | `mvn -B -ntp -f backend/pom.xml -Pintegration verify`<br>`pnpm --dir frontend typecheck && pnpm --dir frontend test && pnpm --dir frontend build`<br>`powershell -File scripts\db-consistency-check.ps1`<br>`$env:E2E_BASE_URL='http://127.0.0.1:8088'; pnpm --dir e2e test:api; pnpm --dir e2e test:browser; pnpm --dir e2e test:master`<br>`python scripts\service-recovery-check.py` |
 | **实验性 / Experimental** | - **AI 离线/本地检索接地 (`BM25 + FieldEvidenceGrounder`)**：原 12 题与新增 16 题留出集 FPR 均为 `0.00%`，但未在独立部署的真实 Embedding（`bge-m3`）或在线付费大模型上做大规模 SLA 评测<br>- **微信小程序构建产物 (`build:mp-weixin`)**：已通过编译构建，未经真机与微信开发者工具联调<br>- **单机 JMeter 冒烟与分页压测**：仅用于同机回归基线，非生产容量结论 | `mvn -B -ntp -f backend/pom.xml -pl geek-ai -Pintegration verify`<br>`pnpm --dir frontend --filter @geek-mall/mobile-uniapp build:mp-weixin`<br>`powershell -File scripts\perf-run.ps1` |
 | **需人工处理 / Manual** | - 触发 `TradeRecoveryManualAttention`（`MANUAL`）或 `TradeLateReturnPending` 时的渠道流水人工对账（只读视图 `trade_historical_refund_reconciliation`）<br>- `DomainEventDeadLetters` 白名单分批重放（单批 ≤ 100 条，`SYSTEM_ADMIN` 操作）<br>- 历史已发货/已结算跨店错单处理与 11 库最小权限分阶段切换（阶段 A→D 回收 `geek` 超权）<br>- 不可逆 Schema 升级（Trade V8/V9、Inventory V7、AI V7–V9）后须向前修复发布，禁止直接回退旧二进制 | 参见 [`docs/recovery-rollout.md`](recovery-rollout.md) 与 [`docs/security-access-matrix.md`](security-access-matrix.md)<br>`pwsh -File scripts/mysql-least-privilege-drill.ps1` |
-| **另行立项 / Future Project** | - 真实微信/支付宝扣款、真实渠道退款到账与税控电子发票<br>- 真实仓储 WMS、第三方退货物流承运商对接、换货与维修闭环<br>- 对外共享/生产前置安全治理：`ChatWebSocketHandler` 鉴权、剩余内部接口恒定时间密钥比对、基础镜像/Nacos shaded Guava 存量 Trivy 漏洞升级、MinIO 长期替代选型、公网 TLS/WAF<br>- 生产级多活容灾、异地备份 RPO/RTO、真实用户埋点与大规模个性化推荐/Milvus 向量检索 | 需独立业务授权、架构评审与安全准入 |
+| **另行立项 / Future Project** | - 真实微信/支付宝扣款、真实渠道退款到账与税控电子发票<br>- 真实仓储 WMS、第三方退货物流承运商对接<br>- 生产级大版本框架跃迁（Spring Framework `6.1 → 7.0` / Spring Security `6.3 → 6.5` / Tomcat `10.1.31 → 10.1.58` 全车队升级）、MinIO 长期替代选型、公网 TLS/WAF<br>- 生产级多活容灾、异地备份 RPO/RTO 与大规模 Milvus 集群向量检索 | 需独立业务授权、架构评审与安全准入 |
+
+---
+
+## 5. 第二轮全面升级验收增量（Round 2：Wave 0–4 双模型协作交付）
+
+> **协作模式**：总调度与主审查官 **Gemini 4 Neon (High)** + 本机 Codex CLI **`gpt-6.2-sol`（`high` 负责深审/辩论/高难施工/交叉终审，`medium` 负责中低难模块）**；基线里程碑 `5b18eec` → 底座 `3703eb0` → Wave 1（7 路 `--worktree` 零重叠合入）→ Wave 2–4 全链路实机验证。
+
+### 5.1 第二轮核心交付能力（Directions A–E）
+
+| 方向 | 第二轮落地内容 | 实测硬证据 |
+|---|---|---|
+| **A. 安全与工程债务清零** | - **WebSocket 聊天全链路鉴权**：Nginx `location = /ws/service/chat` → Gateway `ServiceChatWebSocket`（上游确认后升级、脱敏日志零泄露 `ticket`）→ Service-Center 单次票据 `ChatTickets` + Redis 扇出 `ChatFanout`<br>- **客服订单/售后全联查补全**：`AftersaleInternalController` `/api/v1/internal/aftersales/lookup` + `TradeOrderSupportController` `/support`，彻底消除 `UNAVAILABLE:HTTP_401`<br>- **Checkout 事务解耦（D2）**：依赖 HTTP 调用与序列化移出事务，持有连接期间 `0` 外部调用；统一 `InternalServiceAccess.verifier` 恒定时间密钥比对<br>- **`admin-web` 按需减包**：冷登录 `/login` JS+CSS 经 Brotli 压缩降至 **`57.8 kB`**（较 `786 kB` 基线 **`-92.6%`**） | `geek-gateway` 17/17、`geek-service-center` 20/20、`geek-trade` 39/39；实机 Nginx→Gateway→Service-Center 握手 `101` + REST 经 Redis 扇出推送 + 票据重放 `401` + 网关日志 `0` 泄露；客服联查实测 `tradeLookupStatus=FOUND` + `aftersaleLookupStatus=FOUND` |
+| **B. 实时埋点与高阶业务闭环** | - **A/B 渲染曝光 & AI 对话 `LIVE` 转化漏斗**：签名 `exposureToken`、前端 1 秒可见曝光回传、`ANALYTICS_ACTOR_SECRET` 统一匿名化 HMAC、`BehavioralEventConsumer` 72h 归因窗口实时投影<br>- **换货/维修与分单开票闭环**：`geek-inventory-fulfillment` `V8` 独立换货预占、`geek-aftersale-service` `V4` 质检/维修/发货/买家确认与 7 天自动收口、`geek-trade` `V10` + `geek-settlement` `V5` 分单开票认领与退款冲红事件 `trade.invoice.adjustment-required.v1`<br>- **版本化结算对账单导出**：CSV（防公式注入）与 JSON（`schemaVersion=1`）导出 + 历史不明流水 `REVIEW_REQUIRED` 隔离 | 实机 `HOME_HERO` 曝光 → `/admin/analytics/conversion` 返回 `dataSource="LIVE"`；结算单导出 CSV/JSON 均 `200`；`event-contract-check.py` **15/15 PASS** |
+| **C. AI 导购与搜索进阶** | - 事务化 AI 对话归因事件 `ai.turn.completed.v1` + 集中预算代理 `ModelBudgetProxy`（`APPLICATION` / `DETERMINISTIC` / `REMOTE_EVAL`）<br>- 搜索可选个性化 `PersonalizedSearch`（`V3`、一键清除偏好）；`docker-compose.ai-local.yml` 隔离本地 Ollama 向量候选链路<br>- 修复 `TurnCancellation` / `ModelBudgetProxy` OkHttp 线程安全 `call.cancel()` 与 `OrchestratorService` 提交后发送 `message.complete` 时序竞态 | `geek-ai` Surefire **62/62** + `MultiTurnEvaluationTest` 24 脚本 **65/65** + `AgentExecutionIT` **11/11** + `KnowledgeRetrievalIT` **4/4**；限额远程 DeepSeek Flash 实模型策略校验 **4/4 PASS**（预留实耗 **`$0.017`** `<= $0.05`） |
+| **D. 四端 UI/UX 精品重构** | - 保留全部 Round 1 路由与交互契约，升级 `mall-web` / `admin-web` / `mobile-uniapp` / `ops-screen` 视觉层次、焦点可见、减弱动效（`prefers-reduced-motion`）、H5 `375px` 与大屏 `1920px` 零溢出适配 | 4 端 `typecheck` PASS、Vitest **62/62**、4 端 `build` + `build:mp-weixin` PASS；Playwright 全量 **23/23 PASS**（Round 1 `12` + Round 2 `11`） |
+| **E. 可观测性、镜像加固与 11 库最小权限落地** | - **全栈观测（Wave 2）**：OTel Collector（修复 v0.121.0 `max_interval`）+ Tempo + Prometheus + Grafana + Blackbox + MySQL Exporter，构建 `geekmall-observability-agent:2.16.0`<br>- **基础镜像与依赖加固（Wave 3）**：前端切换 `nginx:1.29-alpine` + `apk upgrade`，后端切换 `mcr.microsoft.com/openjdk/jdk:21-ubuntu` 并升级 `netty-bom:4.1.137.Final` + `bcprov-jdk18on:1.85`<br>- **11 库最小权限真实切换（Wave 4）**：在运行库完成 Stage 1（22 个 `geek_app_*`/`geek_mig_*` + `geek_audit_ro` + `geek_obs_exporter`）→ 11 长驻容器剥离全部 `geek_mig_*` 迁移凭据（仅持 `geek_app_*` DML 凭据并设 `SPRING_FLYWAY_ENABLED=false`）→ Stage 2 彻底回收 `'geek'@'%'` 超权 | Prometheus **31/31 targets UP**、`observability/verify.py scrapes` & `redaction` 双 PASS；7 进程故障恢复 **3/3 PASS**；Trivy 0.76.2 前后端代表镜像全部达成 **OS `0 CRIT / 0 HIGH`**（前端总计 **`0/0`**，`gateway` 依赖从 `4C/40H` → **`1C/19H`**）；隔离演练 **97/97 PASS** + 运行库 `'geek'@'%'` 实测 `ERROR 1044`、`geek_app_trade` 跨库/DDL `ERROR 1142`、11 容器 `0` 迁移凭据泄露、`db-consistency-check.ps1` **16/16 PASS** |
+
+### 5.2 第二轮全量门禁汇总（Round 1 → Round 2 对比）
+
+| 验收项 | Round 1 基线 | Round 2 实测结果 | 增量 / 状态 |
+|---|---:|---:|---|
+| 后端 13 模块 Surefire 单测 | 177/177 | **283/283** | **+106 PASS** |
+| 后端 Failsafe 集成测试（MySQL 8.4 + ES + MQ） | 54/54 | **54/54**（含 9 份新 Flyway 迁移全绿） | **PASS** |
+| 前端 4 应用 Vitest 单测 | 60/60 | **62/62** | **+2 PASS** |
+| Playwright E2E（全 6 项目，Google Chrome） | 12/12 | **23/23**（超权回收后复验全绿） | **+11 PASS** |
+| 事件契约校验 `event-contract-check.py` | 11/11 | **15/15** | **+4 PASS** |
+| 11 库数据一致性 `db-consistency-check.ps1` | 16/16 | **16/16**（只读 `geek_audit_ro` 执行） | **PASS** |
+| 11 库最小权限演练 & 实库超权回收 | 仅隔离演练 97/97 | **隔离 97/97 + 运行库真实回收 + 0 迁移凭据常驻** | **LIVE VERIFIED** |
+| Trivy 0.76.2 安全镜像扫描 | 前端 80 OS / 后端 3 OS + 4C/40H (`gateway`) | **全栈 OS 0/0；前端总计 0/0；`gateway` 1C/19H** | **-100% OS / -75% GW CRIT** |
+| 双模型交叉审查（Neon High ↔ `gpt-6.2-sol high`） | — | **0 P0 / 1 P1 已现场清零（剥离容器 Flyway 迁移凭据）** | **SIGNED OFF** |

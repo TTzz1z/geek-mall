@@ -1,10 +1,12 @@
 import { defineConfig } from '@playwright/test'
 
 const browserChannel = process.env.E2E_BROWSER_CHANNEL || undefined
+const browserExecutable = process.env.E2E_BROWSER_EXECUTABLE || undefined
 
 const browserBaseUse = {
   browserName: 'chromium' as const,
   ...(browserChannel ? { channel: browserChannel } : {}),
+  ...(browserExecutable ? { launchOptions: { executablePath: browserExecutable } } : {}),
   headless: true,
   screenshot: 'only-on-failure' as const,
   trace: 'retain-on-failure' as const

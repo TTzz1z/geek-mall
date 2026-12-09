@@ -24,6 +24,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class GatewayAuthenticationFilterTest {
@@ -73,7 +75,7 @@ class GatewayAuthenticationFilterTest {
 
     @Test
     void revokedAccessTokenRejectedWith401() {
-        when(redis.hasKey(GatewayAuthenticationFilter.revokedTokenKey(validToken))).thenReturn(Mono.just(true));
+        when(redis.hasKey(AuthAccessKeys.revokedTokenKey(validToken))).thenReturn(Mono.just(true));
 
         MockServerWebExchange exchange = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/api/v1/merchant/orders")
@@ -217,6 +219,83 @@ class GatewayAuthenticationFilterTest {
                 return Mono.empty();
             }).block();
             assertThat(reached.get()).as("public path %s", path).isTrue();
+        }
+    }
+
+    @Test
+    void onlyTheExactChatHandshakeBypassesJwt() {
+        var chat = MockServerWebExchange.from(ServiceChatWebSocketTest.upgrade("/ws/service/chat?ticket=opaque-ticket").build());
+        filter.filter(chat, exchange -> exchange.getResponse().setComplete()).block();
+        assertThat(chat.getResponse().getStatusCode()).isNull();
+
+        for (var request : new MockServerHttpRequest[]{
+                ServiceChatWebSocketTest.upgrade("/ws/service/chat/").build(),
+                ServiceChatWebSocketTest.upgrade("/ws/service/chat-extra").build(),
+                ServiceChatWebSocketTest.upgrade("/api/v1/service/ws-ticket").build(),
+                MockServerHttpRequest.get("/ws/service/chat").header(HttpHeaders.UPGRADE, "websocket").build()
+        }) {
+            var exchange = MockServerWebExchange.from(request);
+            filter.filter(exchange, ex -> Mono.error(new AssertionError("Unexpected JWT bypass"))).block();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        }
+        verifyNoInteractions(redis);
+    }
+
+    @Test
+    void guestAbReadAndExposureAcceptVisitorCookieWithoutCsrf() {
+        for (var request : new MockServerHttpRequest.BaseBuilder<?>[]{
+                MockServerHttpRequest.get("/api/v1/marketing/ab/home"),
+                MockServerHttpRequest.post("/api/v1/marketing/ab/home/exposures")
+        }) {
+            var exchange = MockServerWebExchange.from(request.cookie(new HttpCookie("geek_visitor", "signed-value")).build());
+            filter.filter(exchange, downstream -> {
+                assertThat(downstream.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isNull();
+                downstream.getResponse().setStatusCode(HttpStatus.OK);
+                return downstream.getResponse().setComplete();
+            }).block();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
+        }
+        verifyNoInteractions(redis);
+    }
+
+    @Test
+    void abAssignmentAndExposureValidateCredentialsAndCookieWriteCsrf() {
+        var access = new HttpCookie(GatewayAuthenticationFilter.ACCESS_COOKIE, validToken);
+        var csrf = new HttpCookie(GatewayAuthenticationFilter.CSRF_COOKIE, CSRF_TOKEN);
+        String assignment = "/api/v1/marketing/ab/home";
+        String exposure = assignment + "/exposures";
+        GatewayFilterChain authenticated = downstream -> {
+            assertThat(downstream.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION))
+                    .isEqualTo("Bearer " + validToken);
+            downstream.getResponse().setStatusCode(HttpStatus.OK);
+            return downstream.getResponse().setComplete();
+        };
+        for (var request : new MockServerHttpRequest[]{
+                MockServerHttpRequest.get(assignment).cookie(access).build(),
+                MockServerHttpRequest.post(exposure).cookie(access, csrf)
+                        .header(GatewayAuthenticationFilter.CSRF_HEADER, CSRF_TOKEN).build(),
+                MockServerHttpRequest.post(exposure).header(HttpHeaders.AUTHORIZATION, "Bearer " + validToken).build()
+        }) {
+            var exchange = MockServerWebExchange.from(request);
+            filter.filter(exchange, authenticated).block();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
+        }
+        verify(redis, org.mockito.Mockito.times(3)).hasKey(AuthAccessKeys.revokedTokenKey(validToken));
+        var noCsrf = MockServerWebExchange.from(MockServerHttpRequest.post(exposure).cookie(access, csrf).build());
+        filter.filter(noCsrf, ex -> Mono.error(new AssertionError("Cookie write bypassed CSRF"))).block();
+        assertThat(noCsrf.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+
+        when(redis.hasKey(AuthAccessKeys.revokedTokenKey(validToken))).thenReturn(Mono.just(true));
+        for (var request : new MockServerHttpRequest[]{
+                MockServerHttpRequest.get(assignment).cookie(access).build(),
+                MockServerHttpRequest.post(exposure).header(HttpHeaders.AUTHORIZATION, "Bearer invalid").build(),
+                MockServerHttpRequest.post(assignment).build(),
+                MockServerHttpRequest.get(exposure).build(),
+                MockServerHttpRequest.post(exposure + "/other").build()
+        }) {
+            var exchange = MockServerWebExchange.from(request);
+            filter.filter(exchange, ex -> Mono.error(new AssertionError("Unexpected anonymous access"))).block();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         }
     }
 }

@@ -14,7 +14,8 @@ import {
 } from '@phosphor-icons/vue'
 import { getStatusIconSpec } from '@geek-mall/shared-icons'
 import { formatNumber, formatShanghaiClock, formatShanghaiDate } from '@geek-mall/shared-utils'
-import { opsApi } from './api'
+import { opsApi, opsAuth } from './api'
+import type { TokenPair } from '@geek-mall/api-types'
 
 type Overview = Record<string, number>
 type CategoryRow = { dimension: string; value: number }
@@ -298,12 +299,11 @@ async function loginAdmin() {
     if (!loginUser.value.trim() || !loginPass.value) {
       throw new Error('请输入管理员用户名和密码')
     }
-    const tokens = await opsApi.request<{ accessToken: string; refreshToken: string }>('/api/v1/auth/login/password', {
+    const tokens = await opsApi.request<TokenPair>('/api/v1/auth/login/password', {
       method: 'POST',
       body: JSON.stringify({ username: loginUser.value.trim(), password: loginPass.value })
     })
-    localStorage.setItem('geek.ops.accessToken', tokens.accessToken)
-    localStorage.setItem('geek.ops.refreshToken', tokens.refreshToken)
+    opsAuth.setTokens(tokens)
     loginPass.value = ''
     authReady.value = true
     await loadDashboard()
@@ -316,8 +316,7 @@ async function loginAdmin() {
 }
 
 function logoutAdmin() {
-  localStorage.removeItem('geek.ops.accessToken')
-  localStorage.removeItem('geek.ops.refreshToken')
+  opsAuth.clear()
   authReady.value = false
   online.value = false
 }
@@ -418,6 +417,7 @@ async function renderTrendSeries(seriesRows: Array<{ date: string; gmv: number }
   const labels = seriesRows.length ? seriesRows.map(r => r.date.slice(5)) : ['暂无数据']
   const series = seriesRows.length ? seriesRows.map(r => Math.round(Number(r.gmv) / 10000)) : [0]
   chart.setOption({
+    animation: !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     grid: { left: 44, right: 18, top: 28, bottom: 36 },
     tooltip: {
       trigger: 'axis',
@@ -483,6 +483,7 @@ async function renderCategory(rows: CategoryRow[]) {
     itemStyle: { color: DONUT_COLORS[i % DONUT_COLORS.length] }
   }))
   chart.setOption({
+    animation: !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     tooltip: {
       trigger: 'item',
       backgroundColor: 'rgba(17,24,39,.92)',

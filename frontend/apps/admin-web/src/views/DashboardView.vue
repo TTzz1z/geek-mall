@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { ElTable, ElTableColumn } from 'element-plus/es/components/table/index'
+import { ElLoadingDirective as vLoading } from 'element-plus/es/components/loading/index'
+import 'element-plus/es/components/loading/style/css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/table/style/css'
+import 'element-plus/es/components/table-column/style/css'
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -9,6 +15,7 @@ import {
   PhStack as Stack
 } from '@phosphor-icons/vue'
 import { adminApi } from '../api'
+import ConversionMetrics from './ConversionMetrics.vue'
 import { isMerchantWorkspace } from '../rbac'
 import { useSessionStore } from '../session'
 
@@ -236,5 +243,6 @@ onMounted(load)
         </el-table-column>
       </el-table>
     </section>
+  <ConversionMetrics v-if="session.principal?.roles.some(role => role === 'SYSTEM_ADMIN' || role === 'OPS')" />
   </section>
 </template>

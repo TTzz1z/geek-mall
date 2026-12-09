@@ -4,7 +4,8 @@ import { RouterLink } from 'vue-router'
 import { PhCaretRight as CaretRight, PhCpu as Cpu, PhDeviceMobile as DeviceMobile, PhHeadphones as Headphones, PhKeyboard as Keyboard, PhLaptop as Laptop, PhMonitor as Monitor, PhWatch as Watch } from '@phosphor-icons/vue'
 import type { ProductSummary } from '@geek-mall/api-types'
 import heroImage from '../assets/hero-geek-alpine.png'
-import { mallApi } from '../api'
+import { analyticsSessionId, mallApi, recordAttribution } from '../api'
+import { observeRenderedExposure } from '../utils/rendered-exposure'
 import { sellerLabelOf } from '../catalog'
 import { PROMOTION_DISCLOSURES, formatPrice } from '../utils/trade-helpers'
 
@@ -18,6 +19,21 @@ type HeroSlide = {
   cta?: string
   coverUrl: string
 }
+type CmsHero = {
+  type: string; title?: string; subtitle?: string; cta?: string; imageUrl?: string; spuId?: number; spuIds?: number[]
+}
+type HomeAssignment = {
+  assigned: boolean
+  experimentCode: string
+  variantCode: string
+  assignmentId: string
+  pageCode: string
+  pageVersion: string | number
+  exposureToken: string
+  expiresAt?: string
+  config?: { heroTitle?: string; cta?: string; block?: CmsHero; blocks?: CmsHero[] }
+}
+
 type HomeState = {
   source: 'cms' | 'showcase'
   versionNo?: number
@@ -63,9 +79,14 @@ const home = ref<HomeState>({ source: 'showcase', heroes: [], floors: [] })
 const loading = ref(true)
 const error = ref('')
 const heroIndex = ref(0)
+const assignment = ref<{ proof: HomeAssignment; hero: HeroSlide; session: string } | null>(null)
+const heroElement = ref<HTMLElement | null>(null)
+const activeAssignment = computed(() => heroIndex.value === 0 ? assignment.value : null)
+let motion: MediaQueryList | undefined
+let live = false
 let heroTimer: ReturnType<typeof setInterval> | null = null
 
-const currentHero = computed(() => home.value.heroes[heroIndex.value] || {
+const currentHero = computed(() => activeAssignment.value?.hero || home.value.heroes[heroIndex.value] || {
   title: '多品牌数码精选',
   subtitle: '平台自营、官方旗舰与第三方店铺，统一分类与正品保障',
   coverUrl: heroImage,
@@ -190,6 +211,56 @@ async function loadFromCms(): Promise<HomeState> {
   return { source: 'cms', versionNo: page.versionNo, heroes: enrichSlides(heroes, floors), floors, seckill }
 }
 
+async function loadAssignment() {
+  const session = analyticsSessionId()
+  try {
+    const code = import.meta.env.VITE_HOME_EXPERIMENT_CODE || 'HOME_HERO'
+    const proof = await mallApi.request<HomeAssignment>(`/api/v1/marketing/ab/${encodeURIComponent(code)}`)
+    if (!live || analyticsSessionId() !== session || !proof.assigned || !proof.assignmentId ||
+        !proof.variantCode || !proof.exposureToken || proof.experimentCode !== code) return
+    const config = proof.config
+    let block = config?.block ?? config?.blocks?.find(item => item.type === 'HERO')
+    const base = proof.pageCode === 'HOME' && Number(proof.pageVersion) === home.value.versionNo
+      ? home.value.heroes[0] : undefined
+    if (!block && !base && proof.pageCode) {
+      const page = await mallApi.request<{ versionNo: number; blocks: CmsHero[] }>(
+        `/api/v1/cms/pages/${encodeURIComponent(proof.pageCode)}`
+      )
+      if (!live || analyticsSessionId() !== session || Number(proof.pageVersion) !== page.versionNo) return
+      block = page.blocks.find(item => item.type === 'HERO')
+    }
+    if (block?.type === 'HERO' && block.title) {
+      const id = block.spuId || block.spuIds?.[0]
+      assignment.value = {
+        proof, session,
+        hero: {
+          id, title: config?.heroTitle || block.title, subtitle: block.subtitle || '',
+          cta: config?.cta || block.cta, coverUrl: block.imageUrl || (id ? coverOf(id) : heroImage)
+        }
+      }
+    } else if (base && config?.heroTitle) {
+      assignment.value = { proof, session, hero: { ...base, title: config.heroTitle, cta: config.cta || base.cta } }
+    }
+    if (assignment.value) {
+      heroIndex.value = 0
+      stopHeroTimer()
+    }
+  } catch { /* the published home remains available independently */ }
+}
+
+watch([heroElement, activeAssignment], ([element, variant], _previous, onCleanup) => {
+  if (!element || !variant) return
+  onCleanup(observeRenderedExposure(element, async () => {
+    if (analyticsSessionId() !== variant.session ||
+        (variant.proof.expiresAt && Date.parse(variant.proof.expiresAt) <= Date.now())) return
+    const { exposureId } = await mallApi.request<{ exposureId: string }>(
+      `/api/v1/marketing/ab/${encodeURIComponent(variant.proof.experimentCode)}/exposures`,
+      { method: 'POST', body: JSON.stringify({ exposureToken: variant.proof.exposureToken }) }
+    )
+    if (exposureId) recordAttribution(variant.session, { exposureId })
+  }))
+}, { flush: 'post' })
+
 async function loadShowcaseFallback(): Promise<HomeState> {
   const data = await mallApi.request<{ floors: Floor[]; hero?: ProductSummary }>('/api/v1/products/showcase')
   const floors = data.floors || []
@@ -206,7 +277,7 @@ function stopHeroTimer() {
 
 function startHeroTimer() {
   stopHeroTimer()
-  if (home.value.heroes.length <= 1) return
+  if (assignment.value || motion?.matches || home.value.heroes.length <= 1) return
   heroTimer = setInterval(() => {
     heroIndex.value = (heroIndex.value + 1) % home.value.heroes.length
   }, 3000)
@@ -224,9 +295,11 @@ watch(() => home.value.heroes.length, () => {
 
 async function loadHome() {
   loading.value = true
+  assignment.value = null
   error.value = ''
   try {
     home.value = await loadFromCms()
+    void loadAssignment()
   } catch {
     try {
       home.value = await loadShowcaseFallback()
@@ -239,14 +312,28 @@ async function loadHome() {
   }
 }
 
-onMounted(loadHome)
+onMounted(() => {
+  live = true
+  motion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+  motion?.addEventListener('change', startHeroTimer)
+  void loadHome()
+})
 
-onUnmounted(stopHeroTimer)
+onUnmounted(() => {
+  live = false
+  motion?.removeEventListener('change', startHeroTimer)
+  stopHeroTimer()
+})
 </script>
 
 <template>
   <section
+    ref="heroElement"
     class="hero"
+    :data-testid="activeAssignment ? 'ab-variant' : undefined"
+    :data-experiment-code="activeAssignment?.proof.experimentCode"
+    :data-variant-code="activeAssignment?.proof.variantCode"
+    :data-assignment-id="activeAssignment?.proof.assignmentId"
     :style="{ backgroundImage: `url(${currentHero.coverUrl})` }"
     aria-roledescription="carousel"
     aria-labelledby="hero-title"
@@ -282,7 +369,7 @@ onUnmounted(stopHeroTimer)
     </RouterLink>
   </nav>
 
-  <div v-if="loading" class="detail-state" aria-live="polite">正在载入首页精选…</div>
+  <div v-if="loading" class="detail-state home-skeleton" role="status">正在载入首页精选…<span aria-hidden="true" /></div>
   <div v-else-if="error" class="detail-state error" role="alert">
     <p>{{ error }}</p>
     <div class="retry-actions">

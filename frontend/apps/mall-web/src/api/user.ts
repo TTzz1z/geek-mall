@@ -1,5 +1,5 @@
-import type { AuthPrincipal } from '@geek-mall/api-types'
-import { mallApi } from '../api'
+import type { AuthPrincipal, InvoiceApplication, InvoiceEligibility } from '@geek-mall/api-types'
+import { mallApi, tokenStore } from '../api'
 
 export interface MemberProfile {
   userId: number
@@ -54,14 +54,6 @@ export interface InvoiceTitle {
   createdAt: string
 }
 
-export interface InvoiceApplication {
-  applicationNo: string
-  orderNo: string
-  amount: number
-  status: string
-  createdAt: string
-}
-
 export const userApi = {
   session: () => mallApi.request<AuthPrincipal>('/api/v1/auth/session'),
   logout: (refreshToken: string) =>
@@ -81,14 +73,17 @@ export const userApi = {
   messages: () => mallApi.request<UserMessage[]>('/api/v1/user/messages'),
   invoiceTitles: () => mallApi.request<InvoiceTitle[]>('/api/v1/user/invoices/titles'),
   invoices: () => mallApi.request<InvoiceApplication[]>('/api/v1/user/invoices'),
+  invoiceEligibility: (orderNo: string) =>
+    mallApi.request<InvoiceEligibility[]>(`/api/v1/user/invoices/eligibility?orderNo=${encodeURIComponent(orderNo)}`),
   saveInvoiceTitle: (body: { titleType: string; title: string; taxNo?: string }) =>
     mallApi.request<{ titleId: number; title: string }>('/api/v1/user/invoices/titles', {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  applyInvoice: (body: { orderNo: string; titleId: number; amount: number }) =>
-    mallApi.request<{ applicationNo: string; status: string }>('/api/v1/user/invoices', {
+  applyInvoice: (body: { orderNo: string; subOrderNo: string; titleId: number }, key: string) =>
+    mallApi.request<InvoiceApplication>('/api/v1/user/invoices', {
       method: 'POST',
+      headers: { 'X-Idempotency-Key': key },
       body: JSON.stringify(body)
     }),
   createTicket: (body: {
@@ -105,6 +100,5 @@ export const userApi = {
 }
 
 export function clearMallAuth() {
-  localStorage.removeItem('geek.accessToken')
-  localStorage.removeItem('geek.refreshToken')
+  tokenStore.clear()
 }

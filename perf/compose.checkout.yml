@@ -1,0 +1,26 @@
+services:
+  trade:
+    environment:
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "8"
+      PRODUCT_SERVICE_URL: http://checkout-bench:8081
+  checkout-bench:
+    image: python:3.13.5-alpine
+    command: ["python", "-B", "/bench/fixture_server.py", "checkout"]
+    volumes:
+      - ${PERF_FILES_ROOT:-./perf}/fixture_server.py:/bench/fixture_server.py:ro
+    ports: ["127.0.0.1:${PERF_CHECKOUT_HELPER_PORT:-19005}:8081"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/state"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+  mall-web:
+    ports: !override ["127.0.0.1:${PERF_MALL_WEB_PORT:-8088}:80"]
+  admin-web:
+    ports: !override ["127.0.0.1:${PERF_ADMIN_WEB_PORT:-8089}:80"]
+  mobile-uniapp:
+    ports: !override ["127.0.0.1:${PERF_MOBILE_UNIAPP_PORT:-8090}:80"]
+  ops-screen:
+    ports: !override ["127.0.0.1:${PERF_OPS_SCREEN_PORT:-8091}:80"]
+  ai:
+    image: ${PERF_AI_IMAGE:-geek-mall-ai:latest}

@@ -34,6 +34,8 @@ geek:
   product-service-url: ${PRODUCT_SERVICE_URL:http://localhost:9002}
   inventory-service-url: ${INVENTORY_SERVICE_URL:http://localhost:9003}
   marketing-service-url: ${MARKETING_SERVICE_URL:http://localhost:9007}
+  ai-service-url: ${AI_SERVICE_URL:http://localhost:9011}
+  analytics-actor-secret: ${ANALYTICS_ACTOR_SECRET:${geek.auth.jwt-secret}}
   member-service-url: ${MEMBER_SERVICE_URL:http://localhost:9006}
   settlement-service-url: ${SETTLEMENT_SERVICE_URL:http://localhost:9010}
   payment:

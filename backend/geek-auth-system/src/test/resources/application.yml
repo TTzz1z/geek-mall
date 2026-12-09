@@ -19,6 +19,7 @@ spring:
     enabled: true
 
 geek:
+  internal-key: auth-test-internal-service-key
   auth:
     jwt-secret: unit-test-secret-must-have-at-least-thirty-two-bytes
     issuer: geek-mall-test

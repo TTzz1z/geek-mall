@@ -5,12 +5,15 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.geekmall.common.security.AuthAccessKeys;
+import com.geekmall.common.security.JwtService;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -20,6 +23,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -34,6 +38,8 @@ class AuthFlowIntegrationTest {
     @Autowired MockMvc mockMvc;
     @Autowired ObjectMapper objectMapper;
     @Autowired JdbcTemplate jdbc;
+    @Autowired JwtService jwtService;
+    @Autowired StringRedisTemplate redis;
 
     @Test
     void loginRefreshRotationAndLogoutRevocationRoundTrip() throws Exception {
@@ -64,7 +70,9 @@ class AuthFlowIntegrationTest {
                         .content("{\"refreshToken\":\"" + refreshToken2 + "\"}"))
                 .andExpect(status().isOk());
 
-        // Access token is immediately revoked server-side after logout.
+        String revocationKey = AuthAccessKeys.revokedTokenKey(accessToken2);
+        assertThat(redis.opsForValue().get(revocationKey)).isEqualTo("1");
+        assertThat(redis.getExpire(revocationKey)).isBetween(1L, 900L);
         mockMvc.perform(get("/api/v1/auth/session").header("Authorization", "Bearer " + accessToken2))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("AU40101"));
@@ -75,6 +83,19 @@ class AuthFlowIntegrationTest {
                         .content("{\"refreshToken\":\"" + refreshToken2 + "\"}"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("AU40103"));
+    }
+
+    @Test
+    void round2PermissionsAreIssuedForTheIntendedRoles() throws Exception {
+        assertThat(permissions("merchant_a")).contains("settlement:export", "aftersale:workflow:inspect",
+                        "aftersale:workflow:repair", "aftersale:workflow:ship")
+                .doesNotContain("settlement:export:any", "invoice:read:any", "aftersale:arbitration:decide");
+        assertThat(permissions("admin")).contains("settlement:export:any", "invoice:read:any",
+                "aftersale:arbitration:read", "aftersale:arbitration:decide");
+        assertThat(permissions("operator")).contains("settlement:export:any", "invoice:read:any", "aftersale:arbitration:read")
+                .doesNotContain("settlement:export", "aftersale:workflow:ship", "aftersale:arbitration:decide");
+        assertThat(permissions("shopper")).doesNotContain("settlement:export", "settlement:export:any",
+                "invoice:read:any", "aftersale:workflow:ship", "aftersale:arbitration:read");
     }
 
     @Test
@@ -317,6 +338,12 @@ class AuthFlowIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("0"))
                 .andReturn();
+    }
+
+    private Set<String> permissions(String username) throws Exception {
+        var login = loginResult(username, "round2-rbac");
+        String token = objectMapper.readTree(login.getResponse().getContentAsString()).path("data").path("accessToken").asText();
+        return jwtService.parseVerified(token).principal().permissions();
     }
 
     private static Map<String, String> parseCookieValues(List<String> setCookies) {

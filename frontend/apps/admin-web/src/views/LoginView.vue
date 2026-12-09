@@ -19,7 +19,7 @@ const tokenStore = {
   setTokens: (t: TokenPair) => session.save(t),
   clear: () => session.clear()
 }
-const api = new ApiClient(import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080', tokenStore)
+const api = new ApiClient(import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080', tokenStore, session.analyticsSessionId)
 
 async function login() {
   loading.value = true

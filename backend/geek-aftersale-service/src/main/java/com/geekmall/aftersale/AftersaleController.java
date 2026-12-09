@@ -12,6 +12,8 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -22,6 +24,8 @@ import org.springframework.web.bind.annotation.*;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.*;
 
 @RestController
@@ -34,13 +38,23 @@ class AftersaleController {
     private final ObjectMapper mapper;
     private final TradeOrderClient tradeOrders;
     private final TransactionTemplate tx;
+    private final AftersaleWorkflow workflow;
+    private final AftersaleInventoryClient inventory;
 
+    @Autowired
     AftersaleController(JdbcTemplate jdbc, ObjectMapper mapper, TradeOrderClient tradeOrders,
-                        PlatformTransactionManager manager) {
+                        PlatformTransactionManager manager, AftersaleWorkflow workflow, AftersaleInventoryClient inventory) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.tradeOrders = tradeOrders;
         this.tx = new TransactionTemplate(manager);
+        this.workflow = workflow;
+        this.inventory = inventory;
+    }
+
+    AftersaleController(JdbcTemplate jdbc, ObjectMapper mapper, TradeOrderClient tradeOrders,
+                        PlatformTransactionManager manager) {
+        this(jdbc, mapper, tradeOrders, manager, new AftersaleWorkflow(jdbc, mapper), null);
     }
 
     @GetMapping("/aftersales")
@@ -49,7 +63,7 @@ class AftersaleController {
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 SELECT aftersale_no,order_no,order_item_id,type,quantity,status,
                        requested_amount,estimated_amount,approved_amount,approve_reason,actual_refund_amount,
-                       snapshot_json,created_at
+                       snapshot_json,workflow_stage,sub_order_no,created_at
                 FROM aftersale_order WHERE user_id=? ORDER BY created_at DESC
                 """, p.userId());
         return ok(rows.stream().map(row -> toListView(row)).toList(), r);
@@ -61,7 +75,7 @@ class AftersaleController {
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 SELECT aftersale_no,order_no,order_item_id,type,quantity,status,
                        requested_amount,estimated_amount,approved_amount,approve_reason,actual_refund_amount,
-                       snapshot_json,created_at
+                       snapshot_json,workflow_stage,sub_order_no,created_at
                 FROM aftersale_order WHERE merchant_id=? ORDER BY created_at DESC
                 """, TenantContext.requireMerchantId());
         return ok(rows.stream().map(row -> toListView(row)).toList(), r);
@@ -71,23 +85,46 @@ class AftersaleController {
     @PreAuthorize("hasRole('USER')")
     ApiResponse<Map<String, Object>> apply(@Valid @RequestBody Apply b, @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
         Map<String, Object> owned = tradeOrders.requireOwnedPaidItem(p.userId(), b.orderNo(), b.orderItemId(), b.merchantId(), b.quantity());
-        return ok(tx.execute(s -> applyForItem(b, p, owned)), r);
+        AftersaleInventoryClient.Allocation allocation = null;
+        if (AftersaleWorkflow.applies(b.type())) {
+            if (!(owned.get("skuId") instanceof Number sku) || sku.longValue() <= 0
+                    || !(owned.get("subOrderNo") instanceof String subOrder) || subOrder.isBlank()) {
+                throw new BusinessException("AS50312", "原订单履约明细不完整");
+            }
+            allocation = inventory.originalAllocation(r.getHeader(HttpHeaders.AUTHORIZATION), b.orderNo(),
+                    b.merchantId(), b.orderItemId(), sku.longValue(), b.quantity(), b.fulfillmentNo());
+        }
+        var frozen = allocation;
+        return ok(tx.execute(s -> applyForItem(b, p, owned, frozen)), r);
     }
 
-    private Map<String, Object> applyForItem(Apply b, AuthPrincipal p, Map<String, Object> owned) {
+    private Map<String, Object> applyForItem(Apply b, AuthPrincipal p, Map<String, Object> owned,
+                                              AftersaleInventoryClient.Allocation allocation) {
         lockOrderItem(b.orderItemId());
-        // Block duplicate in-flight aftersales on the same order line (terminal states may re-apply).
-        var open = jdbc.queryForList(
-                "SELECT aftersale_no FROM aftersale_order WHERE order_item_id=? AND status NOT IN ('CANCELLED','REJECTED','COMPLETED') LIMIT 1 FOR UPDATE",
-                b.orderItemId());
+        String fulfillmentNo = allocation == null ? null : allocation.fulfillmentNo();
+        var open = jdbc.queryForList("""
+                SELECT aftersale_no FROM aftersale_order WHERE order_item_id=?
+                  AND status NOT IN ('CANCELLED','REJECTED','COMPLETED')
+                  AND (? IS NULL OR original_fulfillment_no IS NULL OR original_fulfillment_no=?)
+                LIMIT 1 FOR UPDATE
+                """, b.orderItemId(), fulfillmentNo, fulfillmentNo);
         if (!open.isEmpty()) {
             throw new BusinessException("AS40901", "该商品已有进行中的售后单：" + open.getFirst().get("aftersale_no"));
+        }
+        if (allocation != null) {
+            Integer used = jdbc.queryForObject("""
+                    SELECT COALESCE(SUM(quantity),0) FROM aftersale_order
+                    WHERE order_item_id=? AND original_fulfillment_no=? AND status NOT IN ('CANCELLED','REJECTED')
+                    """, Integer.class, b.orderItemId(), fulfillmentNo);
+            if (b.quantity() + used > allocation.shippedQuantity()) {
+                throw new BusinessException("AS40912", "售后数量超过原履约单已发货可退数量");
+            }
         }
         int purchasedQty = owned.get("quantity") instanceof Number n ? n.intValue() : b.quantity();
         BigDecimal payableAmount = asMoney(owned.get("payableAmount"));
         if (payableAmount == null) payableAmount = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
 
-        ItemLedger ledger = computeItemLedger(b.orderItemId(), null, purchasedQty, payableAmount);
+        ItemLedger ledger = computeItemLedger(b.orderItemId(), null, purchasedQty, payableAmount, true);
         if (b.quantity() > ledger.remainingQty()) {
             throw new BusinessException("AS40902", "售后数量超过可申请数量");
         }
@@ -127,15 +164,24 @@ class AftersaleController {
         snap.put("payableAmount", payableAmount);
         snap.put("orderStatus", owned.get("status"));
         snap.put("title", owned.get("title"));
+        snap.put("merchantId", b.merchantId());
+        snap.put("subOrderNo", owned.get("subOrderNo"));
+        snap.put("skuId", owned.get("skuId"));
+        if (allocation != null) {
+            snap.put("originalFulfillmentNo", fulfillmentNo);
+            snap.put("originalWarehouseId", allocation.warehouseId());
+        }
         String snapshot = json(snap);
 
         jdbc.update("""
                 INSERT INTO aftersale_order
                   (id,aftersale_no,order_no,order_item_id,user_id,merchant_id,type,quantity,reason,status,
-                   requested_amount,estimated_amount,approved_amount,snapshot_json,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,'APPLIED',?,?,0,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                   requested_amount,estimated_amount,approved_amount,snapshot_json,sub_order_no,sku_id,
+                   original_fulfillment_no,original_warehouse_id,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,'APPLIED',?,?,0,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
                 """, id, no, b.orderNo(), b.orderItemId(), p.userId(), b.merchantId(), b.type(), b.quantity(),
-                b.reason(), requestedAmount, estimatedAmount, snapshot);
+                b.reason(), requestedAmount, estimatedAmount, snapshot, owned.get("subOrderNo"), owned.get("skuId"),
+                fulfillmentNo, allocation == null ? null : allocation.warehouseId());
         log(id, null, "APPLIED", "USER", p.userId(), b.reason());
         return detail(no, p.userId(), false);
     }
@@ -180,7 +226,7 @@ class AftersaleController {
         AftersaleStateMachine.require(String.valueOf(row.get("status")), "APPROVED");
 
         ItemSnapshot snap = resolveItemSnapshot(row);
-        ItemLedger ledger = computeItemLedger(orderItemId, aftersaleId, snap.purchasedQty(), snap.payableAmount());
+        ItemLedger ledger = computeItemLedger(orderItemId, aftersaleId, snap.purchasedQty(), snap.payableAmount(), true);
         BigDecimal remainingRefundable = ledger.remainingAmount();
 
         BigDecimal requestedAmount = asMoney(row.get("requested_amount"));
@@ -232,12 +278,15 @@ class AftersaleController {
         // RETURN_REFUND stays APPROVED until user submits return logistics
         if ("REFUND_ONLY".equals(type)) {
             update(row, "REFUNDING", "SYSTEM", 0, null);
-        } else if ("EXCHANGE".equals(type)) {
-            update(row, "EXCHANGING", "SYSTEM", 0, null);
-        } else if ("REPAIR".equals(type)) {
-            update(row, "REPAIRING", "SYSTEM", 0, null);
+        } else if (AftersaleWorkflow.applies(type)) {
+            startFulfillmentWorkflow(row, "MERCHANT", p.userId());
         }
         return detail(no, 0, true);
+    }
+
+    private void startFulfillmentWorkflow(Map<String, Object> row, String actor, long operatorId) {
+        update(row, "EXCHANGE".equals(row.get("type")) ? "EXCHANGING" : "REPAIRING", actor, operatorId, null);
+        workflow.approved(row, actor, operatorId);
     }
 
     @PostMapping("/merchant/aftersales/{no}/reject")
@@ -254,6 +303,7 @@ class AftersaleController {
     @Transactional
     ApiResponse<Map<String, Object>> receive(@PathVariable String no, @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
         Map<String, Object> row = merchant(no);
+        if (AftersaleWorkflow.current(row)) throw new BusinessException("AS40913", "需由原履约仓确认入库");
         return ok(completeWarehouseReceive(row, no, "MERCHANT", p.userId()), r);
     }
 
@@ -263,7 +313,12 @@ class AftersaleController {
     ApiResponse<Map<String, Object>> complete(@PathVariable String no, @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
         Map<String, Object> row = merchant(no);
         AftersaleStateMachine.require(String.valueOf(row.get("status")), "COMPLETED");
-        update(row, "COMPLETED", "MERCHANT", p.userId(), "履约完成");
+        if (AftersaleWorkflow.current(row)) throw new BusinessException("AS40913", "出库后由买家确认收货");
+        if (AftersaleWorkflow.applies(row.get("type"))) {
+            workflow.complete(row, "MERCHANT", p.userId());
+        } else {
+            update(row, "COMPLETED", "MERCHANT", p.userId(), "履约完成");
+        }
         return ok(detail(no, 0, true), r);
     }
 
@@ -271,10 +326,28 @@ class AftersaleController {
     @PreAuthorize("hasRole('USER')")
     @Transactional
     ApiResponse<Map<String, Object>> returning(@PathVariable String no, @RequestParam @NotBlank String trackingNo,
-                                               @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
+                                                @RequestParam(required = false) String carrierCode,
+                                                @RequestHeader(value = "X-Idempotency-Key", required = false) String key,
+                                                @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
         Map<String, Object> row = owned(no, p.userId());
+        if (AftersaleWorkflow.current(row)) return ok(workflow.returnLogistics(row, key, carrierCode, trackingNo, p.userId()), r);
         transition(row, "RETURNING", "USER", p.userId(), trackingNo);
         return ok(detail(no, p.userId(), false), r);
+    }
+
+    @PostMapping("/merchant/aftersales/{no}/workflow-actions")
+    @PreAuthorize("hasRole('MERCHANT')")
+    ApiResponse<Map<String, Object>> workflowAction(@PathVariable String no,
+             @RequestHeader("X-Idempotency-Key") String key, @Valid @RequestBody AftersaleWorkflow.ActionRequest body,
+             @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
+        return ok(tx.execute(status -> workflow.action(merchant(no), key, body, p.userId())), r);
+    }
+
+    @PostMapping("/aftersales/{no}/confirm-receipt")
+    @PreAuthorize("hasRole('USER')")
+    ApiResponse<Map<String, Object>> confirmReceipt(@PathVariable String no,
+             @RequestHeader("X-Idempotency-Key") String key, @AuthenticationPrincipal AuthPrincipal p, HttpServletRequest r) {
+        return ok(tx.execute(status -> workflow.confirm(owned(no, p.userId()), key, p.userId())), r);
     }
 
     @PostMapping("/aftersales/{no}/arbitration")
@@ -316,11 +389,11 @@ class AftersaleController {
         Map<String, Object> a = jdbc.queryForMap(
                 "SELECT a.id,a.aftersale_id,o.aftersale_no,o.status,o.type,o.order_no,o.order_item_id,o.quantity,o.approved_amount,o.requested_amount FROM aftersale_arbitration a JOIN aftersale_order o ON o.id=a.aftersale_id WHERE a.id=? FOR UPDATE",
                 id);
-        transition(String.valueOf(a.get("aftersale_no")), decision, "PLATFORM", p.userId(), reason, true);
+        var row = jdbc.queryForMap("SELECT * FROM aftersale_order WHERE id=? FOR UPDATE", a.get("aftersale_id"));
+        transition(row, decision, "PLATFORM", p.userId(), reason);
         jdbc.update("UPDATE aftersale_arbitration SET status='DECIDED',decision=?,decision_reason=?,operator_id=?,decided_at=CURRENT_TIMESTAMP WHERE id=?",
                 decision, reason, p.userId(), id);
         if ("APPROVED".equals(decision)) {
-            var row = jdbc.queryForMap("SELECT * FROM aftersale_order WHERE aftersale_no=?", a.get("aftersale_no"));
             BigDecimal approved = asMoney(row.get("approved_amount"));
             BigDecimal requested = asMoney(row.get("requested_amount"));
             if ((approved == null || approved.signum() == 0) && requested != null && requested.signum() > 0) {
@@ -332,7 +405,7 @@ class AftersaleController {
             } else if ("RETURN_REFUND".equals(String.valueOf(row.get("type")))) {
                 // Wait for return logistics / warehouse receive before refund
             } else {
-                update(row, "COMPLETED", "PLATFORM", p.userId(), "仲裁支持用户诉求");
+                startFulfillmentWorkflow(row, "PLATFORM", p.userId());
             }
         }
         return ok(detail(String.valueOf(a.get("aftersale_no")), 0, true), r);
@@ -351,9 +424,10 @@ class AftersaleController {
 
     Map<String, Object> receiveWarehouse(String no, WarehouseReceiveRequest req) {
         return tx.execute(status -> {
-            Map<String, Object> row = jdbc.queryForList("SELECT * FROM aftersale_order WHERE aftersale_no=? FOR UPDATE", no).stream()
-                    .findFirst()
-                    .orElseThrow(() -> new BusinessException("AS40401", "售后单不存在"));
+            var items = jdbc.queryForList("SELECT order_item_id FROM aftersale_order WHERE aftersale_no=?", Long.class, no);
+            if (items.isEmpty()) throw new BusinessException("AS40401", "售后单不存在");
+            lockOrderItem(items.getFirst());
+            Map<String, Object> row = lockedCase(no);
             long aftersaleId = ((Number) row.get("id")).longValue();
             long aftersaleMerchantId = ((Number) row.get("merchant_id")).longValue();
             String aftersaleOrderNo = String.valueOf(row.get("order_no"));
@@ -370,28 +444,42 @@ class AftersaleController {
                         no, req.fulfillmentNo(), aftersaleOrderNo, req.orderNo());
                 throw new BusinessException("AS40312", "仓审入库订单号不匹配");
             }
+            if (AftersaleWorkflow.current(row) && !req.fulfillmentNo().equals(row.get("original_fulfillment_no"))) {
+                throw new BusinessException("AS40314", "仓审入库履约单不匹配");
+            }
             WarehouseReceiveItem matchedItem = req.items().stream()
                     .filter(item -> Long.valueOf(aftersaleOrderItemId).equals(item.orderItemId()))
                     .findFirst()
                     .orElse(null);
-            if (matchedItem == null) {
+            if (matchedItem == null || (AftersaleWorkflow.current(row) && !matchedItem.skuId().equals(row.get("sku_id")))) {
                 logger.warn("warehouse_receive_rejected code=AS40313 aftersaleNo={} fulfillmentNo={} expectedOrderItemId={} itemCount={}",
                         no, req.fulfillmentNo(), aftersaleOrderItemId, req.items().size());
                 throw new BusinessException("AS40313", "仓审入库履约明细不包含该售后订单行");
             }
 
             List<Integer> otherReceived = jdbc.queryForList(
-                    "SELECT quantity FROM aftersale_order WHERE order_item_id=? AND id<>? AND status IN ('RECEIVED','REFUNDING','COMPLETED') FOR UPDATE",
+                    """
+                    SELECT quantity FROM aftersale_order WHERE order_item_id=? AND id<>? AND
+                        (status IN ('RECEIVED','REFUNDING','COMPLETED') OR workflow_stage IN
+                         ('RECEIVED','REPLACEMENT_PENDING','REPLACEMENT_READY','REPAIR_IN_PROGRESS','REPAIR_READY',
+                          'RETURN_ORIGINAL_READY','OUTBOUND_SHIPPED'))
+                    FOR UPDATE
+                    """,
                     Integer.class, aftersaleOrderItemId, aftersaleId);
             int alreadyReceivedQty = otherReceived.stream().mapToInt(Integer::intValue).sum();
             int maxShippedQty = Math.max(matchedItem.shippedQty(), matchedItem.merchantTotalShippedQty());
-            if (matchedItem.shippedQty() <= 0 || alreadyReceivedQty + aftersaleQty > maxShippedQty) {
+            if (matchedItem.shippedQty() <= 0 || alreadyReceivedQty + aftersaleQty > maxShippedQty
+                    || (AftersaleWorkflow.current(row) && aftersaleQty > matchedItem.shippedQty())) {
                 logger.warn("warehouse_receive_rejected code=AS40911 aftersaleNo={} fulfillmentNo={} orderItemId={} shippedQty={} merchantTotalShippedQty={} alreadyReceivedQty={} aftersaleQty={}",
                         no, req.fulfillmentNo(), aftersaleOrderItemId, matchedItem.shippedQty(),
                         matchedItem.merchantTotalShippedQty(), alreadyReceivedQty, aftersaleQty);
                 throw new BusinessException("AS40911", "仓审入库数量超过该订单行已发货可退数量");
             }
 
+            if (AftersaleWorkflow.current(row)) {
+                workflow.received(row, req.operatorId());
+                return detail(no, 0, true);
+            }
             return completeWarehouseReceive(row, no, "WAREHOUSE", req.operatorId());
         });
     }
@@ -401,14 +489,57 @@ class AftersaleController {
         if ("RECEIVED".equals(status) || "REFUNDING".equals(status) || "COMPLETED".equals(status)) {
             return detail(no, 0, true);
         }
+        if (AftersaleWorkflow.stage(row) == AftersaleWorkflow.Stage.LEGACY_PENDING
+                && ("EXCHANGING".equals(status) || "REPAIRING".equals(status))) {
+            workflow.complete(row, operatorType, operatorId);
+            return detail(no, 0, true);
+        }
         transition(row, "RECEIVED", operatorType, operatorId, "仓库验收通过");
         if ("RETURN_REFUND".equals(row.get("type"))) {
             update(row, "REFUNDING", "SYSTEM", 0, null);
-        } else if (Set.of("EXCHANGE", "REPAIR").contains(String.valueOf(row.get("type")))) {
-            update(row, "COMPLETED", "SYSTEM", 0, "换货/维修完成");
+        } else if (AftersaleWorkflow.applies(row.get("type"))) {
+            workflow.complete(row, "SYSTEM", 0);
         }
         return detail(no, 0, true);
     }
+
+    Map<String, Object> outboundDelivered(String no, AftersaleWorkflow.Delivery body) {
+        return tx.execute(status -> workflow.delivered(lockedCase(no), body, Instant.now()));
+    }
+
+    private Map<String, Object> lockedCase(String no) {
+        var rows = jdbc.queryForList("SELECT * FROM aftersale_order WHERE aftersale_no=? FOR UPDATE", no);
+        if (rows.isEmpty()) throw new BusinessException("AS40401", "售后单不存在");
+        return rows.getFirst();
+    }
+
+    Lookup lookup(long buyerId, String orderNo, String aftersaleNo) {
+        if (buyerId <= 0 || (orderNo == null && aftersaleNo == null)
+                || (orderNo != null && (orderNo.isBlank() || orderNo.length() > 64))
+                || (aftersaleNo != null && (aftersaleNo.isBlank() || aftersaleNo.length() > 64))) {
+            throw new BusinessException("AS40013", "请提供买家以及订单号或售后单号");
+        }
+        String sql = """
+                SELECT order_no,aftersale_no,sub_order_no,merchant_id,type,status,workflow_stage
+                FROM aftersale_order WHERE user_id=? AND
+                """ + (aftersaleNo != null ? "aftersale_no=?" : "order_no=?") + " ORDER BY id LIMIT 51";
+        var rows = jdbc.query(sql, (rs, i) -> new LookupRow(rs.getString("order_no"),
+                new LookupCase(rs.getString("aftersale_no"), rs.getString("sub_order_no"), rs.getLong("merchant_id"),
+                        rs.getString("type"), rs.getString("status"), rs.getString("workflow_stage"))),
+                buyerId, aftersaleNo != null ? aftersaleNo : orderNo).stream().filter(row ->
+                aftersaleNo != null ? aftersaleNo.equals(row.item().aftersaleNo()) : orderNo.equals(row.orderNo())).toList();
+        if (rows.isEmpty()) throw new BusinessException("AS40412", "售后单不存在");
+        if (orderNo != null && !orderNo.equals(rows.getFirst().orderNo())) {
+            throw new BusinessException("AS40914", "订单号与售后单号不匹配");
+        }
+        return new Lookup(rows.getFirst().orderNo(), buyerId, rows.stream().limit(50).map(LookupRow::item).toList(),
+                rows.size() > 50);
+    }
+
+    record Lookup(String orderNo, long buyerId, List<LookupCase> cases, boolean truncated) {}
+    record LookupCase(String aftersaleNo, String subOrderNo, long merchantId, String type, String status,
+                      String workflowStage) {}
+    private record LookupRow(String orderNo, LookupCase item) {}
 
     private void lockOrderItem(long orderItemId) {
         jdbc.update("""
@@ -418,13 +549,12 @@ class AftersaleController {
         jdbc.queryForList("SELECT order_item_id FROM aftersale_order_item_lock WHERE order_item_id=? FOR UPDATE", orderItemId);
     }
 
-    private ItemLedger computeItemLedger(long orderItemId, Long excludeAftersaleId, int purchasedQty, BigDecimal payableAmount) {
+    private ItemLedger computeItemLedger(long orderItemId, Long excludeAftersaleId, int purchasedQty, BigDecimal payableAmount, boolean lock) {
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 SELECT id, type, quantity, status, requested_amount, approved_amount, actual_refund_amount
                 FROM aftersale_order
                 WHERE order_item_id=? AND status NOT IN ('CANCELLED','REJECTED')
-                FOR UPDATE
-                """, orderItemId);
+                """ + (lock ? " FOR UPDATE" : ""), orderItemId);
         int usedQty = 0;
         BigDecimal committedAmount = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
         for (Map<String, Object> r : rows) {
@@ -486,10 +616,12 @@ class AftersaleController {
 
     private ItemSnapshot parseSnapshot(Object snapshotObj) {
         if (snapshotObj == null) return null;
-        String raw = String.valueOf(snapshotObj);
+        String raw = snapshotObj instanceof byte[] bytes
+                ? new String(bytes, StandardCharsets.UTF_8) : String.valueOf(snapshotObj);
         if (raw.isBlank()) return null;
         try {
             JsonNode node = mapper.readTree(raw);
+            if (node.isTextual()) node = mapper.readTree(node.asText());
             if (node.hasNonNull("purchasedQuantity") && node.hasNonNull("payableAmount")) {
                 int qty = node.path("purchasedQuantity").asInt();
                 BigDecimal payable = new BigDecimal(node.path("payableAmount").asText("0")).setScale(2, RoundingMode.HALF_UP);
@@ -509,6 +641,8 @@ class AftersaleController {
         out.put("type", row.get("type"));
         out.put("quantity", row.get("quantity"));
         out.put("status", row.get("status"));
+        out.put("workflowStage", row.get("workflow_stage"));
+        out.put("subOrderNo", row.get("sub_order_no"));
         out.put("requestedAmount", row.get("requested_amount"));
         out.put("estimatedAmount", row.get("estimated_amount"));
         out.put("approvedAmount", row.get("approved_amount"));
@@ -517,7 +651,7 @@ class AftersaleController {
         out.put("createdAt", row.get("created_at"));
         ItemSnapshot snap = parseSnapshot(row.get("snapshot_json"));
         if (snap != null && row.get("order_item_id") instanceof Number n) {
-            ItemLedger ledger = computeItemLedger(n.longValue(), null, snap.purchasedQty(), snap.payableAmount());
+            ItemLedger ledger = computeItemLedger(n.longValue(), null, snap.purchasedQty(), snap.payableAmount(), false);
             out.put("remainingRefundableQty", ledger.remainingQty());
             out.put("remainingRefundableAmount", ledger.remainingAmount());
         }
@@ -557,10 +691,7 @@ class AftersaleController {
     private Map<String, Object> detail(String no, long user, boolean staff) {
         var rows = jdbc.queryForList(
                 """
-                SELECT id, aftersale_no, order_no, order_item_id, type, quantity, reason, status,
-                       requested_amount, estimated_amount, approved_amount, approve_reason, actual_refund_amount,
-                       snapshot_json, created_at, updated_at
-                FROM aftersale_order WHERE aftersale_no=?
+                SELECT * FROM aftersale_order WHERE aftersale_no=?
                 """ + (staff ? "" : " AND user_id=?"),
                 staff ? new Object[]{no} : new Object[]{no, user});
         if (rows.isEmpty()) throw new BusinessException("AS40401", "售后单不存在");
@@ -575,7 +706,10 @@ class AftersaleController {
         d.put("type", raw.get("type"));
         d.put("quantity", raw.get("quantity"));
         d.put("reason", raw.get("reason"));
-        d.put("status", raw.get("status"));
+        d.putAll(AftersaleWorkflow.view(raw));
+        d.put("subOrderNo", raw.get("sub_order_no"));
+        d.put("originalFulfillmentNo", raw.get("original_fulfillment_no"));
+        d.put("originalWarehouseId", raw.get("original_warehouse_id"));
         d.put("requestedAmount", raw.get("requested_amount"));
         d.put("estimatedAmount", raw.get("estimated_amount"));
         d.put("approvedAmount", raw.get("approved_amount"));
@@ -586,7 +720,7 @@ class AftersaleController {
 
         ItemSnapshot snap = parseSnapshot(raw.get("snapshot_json"));
         if (snap != null) {
-            ItemLedger ledger = computeItemLedger(orderItemId, null, snap.purchasedQty(), snap.payableAmount());
+            ItemLedger ledger = computeItemLedger(orderItemId, null, snap.purchasedQty(), snap.payableAmount(), false);
             d.put("remainingRefundableQty", ledger.remainingQty());
             d.put("remainingRefundableAmount", ledger.remainingAmount());
         }
@@ -647,9 +781,10 @@ class AftersaleController {
     private record ItemSnapshot(int purchasedQty, BigDecimal payableAmount) {}
     private record ItemLedger(int usedQty, int remainingQty, BigDecimal committedAmount, BigDecimal remainingAmount) {}
 
-    record Apply(@NotBlank String orderNo, @NotNull Long orderItemId, @NotNull Long merchantId,
-                 @Pattern(regexp = "REFUND_ONLY|RETURN_REFUND|EXCHANGE|REPAIR") String type,
-                 @Min(1) int quantity, @NotBlank String reason, BigDecimal amount) {}
+    record Apply(@NotBlank @Size(max = 64) String orderNo, @NotNull Long orderItemId, @NotNull Long merchantId,
+                 @NotBlank @Pattern(regexp = "REFUND_ONLY|RETURN_REFUND|EXCHANGE|REPAIR") String type,
+                 @Min(1) int quantity, @NotBlank @Size(max = 500) String reason, BigDecimal amount,
+                 @Size(max = 64) String fulfillmentNo) {}
 
     record Review(@NotNull Long orderItemId, @NotNull Long merchantId, @Min(1) @Max(5) int score,
                   @NotBlank String content, boolean anonymous) {}

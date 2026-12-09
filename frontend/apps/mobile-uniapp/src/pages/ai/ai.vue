@@ -281,13 +281,13 @@ function onInputBlur() {
         @blur="onInputBlur"
         @confirm="sendMessage('GUIDE')"
       />
-      <view
-        class="composer-send"
+      <button
+        class="composer-send" :disabled="sending || !input.trim()"
         :class="{ disabled: sending || !input.trim() }"
         @click="sendMessage('GUIDE')"
       >
         {{ sending ? '思考中' : '发送' }}
-      </view>
+      </button>
     </view>
   </view>
 </template>

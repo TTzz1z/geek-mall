@@ -9,7 +9,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.math.BigDecimal;
-import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -40,10 +40,8 @@ class TradeOrderClient {
             if (!List.of("PAID", "SHIPPED", "PARTIAL_SHIPPED", "COMPLETED").contains(status)) {
                 throw new BusinessException("AS40910", "订单状态不可售后: " + status);
             }
-            List<JsonNode> items = new ArrayList<>();
             for (JsonNode sub : data.path("subOrders")) {
                 for (JsonNode item : sub.path("items")) {
-                    items.add(item);
                     long id = item.path("id").asLong();
                     if (id == orderItemId) {
                         long itemMerchant = sub.path("merchantId").asLong();
@@ -57,14 +55,17 @@ class TradeOrderClient {
                         BigDecimal payable = item.path("payableAmount").isMissingNode()
                                 ? BigDecimal.ZERO
                                 : new BigDecimal(item.path("payableAmount").asText("0"));
-                        return Map.of(
-                                "orderNo", orderNo,
-                                "orderItemId", orderItemId,
-                                "merchantId", merchantId,
-                                "status", status,
-                                "quantity", orderedQty,
-                                "payableAmount", payable,
-                                "title", item.path("title").asText(""));
+                        Map<String, Object> snapshot = new LinkedHashMap<>();
+                        snapshot.put("orderNo", orderNo);
+                        snapshot.put("orderItemId", orderItemId);
+                        snapshot.put("merchantId", merchantId);
+                        snapshot.put("status", status);
+                        snapshot.put("quantity", orderedQty);
+                        snapshot.put("payableAmount", payable);
+                        snapshot.put("title", item.path("title").asText(""));
+                        snapshot.put("subOrderNo", sub.path("subOrderNo").asText(null));
+                        snapshot.put("skuId", item.path("skuId").isMissingNode() ? null : item.path("skuId").asLong());
+                        return snapshot;
                     }
                 }
             }

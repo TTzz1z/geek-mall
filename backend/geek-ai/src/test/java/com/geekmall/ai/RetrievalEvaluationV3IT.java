@@ -10,6 +10,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -150,7 +151,71 @@ class RetrievalEvaluationV3IT {
         assertThat(((Number) e2eTest.get("abstentionRate")).doubleValue()).isGreaterThanOrEqualTo(0.80);
     }
 
+    @Test
+    @EnabledIfEnvironmentVariable(named = "R2_LOCAL_EMBEDDING_URL", matches = ".+")
+    void comparePinnedLocalModelOnFrozenHoldout() throws Exception {
+        Path reportDir = Path.of(System.getProperty("rag.reportDir", "D:/Temp/Codex/r2-ai-search"));
+        Files.createDirectories(reportDir);
+        Path output = reportDir.resolve("round2-retrieval.json");
+        var report = new LinkedHashMap<String, Object>();
+        var failures = new ArrayList<String>();
+        report.put("fallbacks", failures);
+        try {
+            var holdout = mapper.readValue(Path.of("../../e2e/ai-redteam/retrieval-holdout.json").toFile(),
+                    new TypeReference<List<RetrievalEvaluation.Judgment>>() {});
+            assertThat(holdout).hasSize(40);
+            assertThat(holdout.stream().map(RetrievalEvaluation.Judgment::id).distinct()).hasSize(40);
+            assertThat(holdout.stream().filter(item -> item.relevance().isEmpty())).hasSize(20);
+            assertThat(holdout).allMatch(item -> "HOLDOUT".equals(item.split()));
+            report.put("coldDefinition", "First query pass after indexing and the embedding health probe");
+            String esUrl = "http://" + elastic.getHost() + ":" + elastic.getMappedPort(9200);
+            var lexicalDb = freshDatabase(true);
+            var hybridDb = freshDatabase(true);
+            var lexicalOnly = new EmbeddingClient("", "unused", "");
+            var model = new EmbeddingClient(System.getenv("R2_LOCAL_EMBEDDING_URL"), "bge-m3", "", EmbeddingClient.BGE_M3_DIGEST);
+            var lexical = new HybridRagService(lexicalDb, mapper, lexicalOnly, esUrl, "round2-lexical-g1", 0, true, 0.30, 0);
+            var hybrid = new HybridRagService(hybridDb, mapper, model, esUrl, "round2-hybrid-g1", 0, true, 0.30, 0);
+            report.put("embedding", hybrid.benchmarkEmbedding());
+            report.put("lexical", measure(lexicalDb, lexical, holdout));
+            report.put("hybrid", measure(hybridDb, hybrid, holdout));
+            var oldRag = new HybridRagService(freshDatabase(false), mapper, lexicalOnly, esUrl,
+                    "round2-original-v2", 0, true, 0.30, 0);
+            indexAll(oldRag);
+            report.put("legacyV2", new RetrievalEvaluation(oldRag, mapper).evaluate(5));
+            report.put("embeddingAfter", hybrid.benchmarkEmbedding());
+        } catch (Exception | AssertionError failure) {
+            failures.add(failure.getClass().getSimpleName() + ": " + failure.getMessage());
+            throw failure;
+        } finally {
+            mapper.writerWithDefaultPrettyPrinter().writeValue(output.toFile(), report);
+        }
+    }
+
+    private Map<String, Object> measure(JdbcTemplate db, HybridRagService rag,
+                                       List<RetrievalEvaluation.Judgment> holdout) throws Exception {
+        long started = System.nanoTime();
+        indexAll(rag);
+        double indexMs = (System.nanoTime() - started) / 1_000_000.0;
+        var index = rag.benchmarkIndex();
+        assertThat(index.get("coverageComplete")).isEqualTo(true);
+        var eval = new RetrievalEvaluation(rag, mapper);
+        var cold = eval.evaluateDataset("round2", holdout, 5, "HOLDOUT");
+        var warm = new ArrayList<Map<String, Object>>();
+        for (int run = 0; run < 3; run++) warm.add(eval.evaluateDataset("round2", holdout, 5, "HOLDOUT"));
+        return Map.of("indexingMs", indexMs, "index", index, "cold", cold, "warm", warm,
+                "legacyV3", eval.evaluateV3(5, "TEST"),
+                "legacyAnswers", runEndToEndAnswerEval(db, rag, "TEST"),
+                "holdoutAnswers", runEndToEndAnswerEval(db, rag, holdout, "HOLDOUT"));
+    }
+
     private Map<String, Object> runEndToEndAnswerEval(JdbcTemplate jdbc, HybridRagService rag, String split) throws Exception {
+        List<RetrievalEvaluation.Judgment> allCases = mapper.readValue(
+                new ClassPathResource("eval/retrieval-v3.json").getInputStream(), new TypeReference<>() {});
+        return runEndToEndAnswerEval(jdbc, rag, allCases, split);
+    }
+
+    private Map<String, Object> runEndToEndAnswerEval(JdbcTemplate jdbc, HybridRagService rag,
+            List<RetrievalEvaluation.Judgment> allCases, String split) throws Exception {
         JsonNode corpus = mapper.readTree(new ClassPathResource("eval/retrieval-v3-corpus.json").getInputStream());
         JsonNode liveCatalog = corpus.path("liveSkuCatalog");
         HttpServer skuApi = startSkuFixtureServer(liveCatalog);
@@ -167,8 +232,6 @@ class RetrievalEvaluationV3IT {
                     planner, new PlanValidator(5), new ContextPacker(jdbc, mapper), telemetry,
                     new TurnStore(jdbc, mapper), true, 5, 2, 4);
 
-            List<RetrievalEvaluation.Judgment> allCases = mapper.readValue(
-                    new ClassPathResource("eval/retrieval-v3.json").getInputStream(), new TypeReference<>() {});
             var selected = allCases.stream().filter(c -> split.equals(c.split())).toList();
 
             int total = 0, answerAccurate = 0;
@@ -196,6 +259,19 @@ class RetrievalEvaluationV3IT {
                 List<Map<String, Object>> toolList = (List<Map<String, Object>>) res.getOrDefault("tools", List.of());
 
                 boolean casePass = containsExpected && noForbidden;
+                var fallbacks = new ArrayList<>(toolList.stream()
+                        .filter(t -> t.get("result") instanceof Map<?, ?> summary
+                                && summary.get("retrievalFallbacks") instanceof List<?>)
+                        .flatMap(t -> ((List<?>) ((Map<?, ?>) t.get("result")).get("retrievalFallbacks")).stream())
+                        .map(String::valueOf).toList());
+                if (res.get("events") instanceof List<?> events) {
+                    for (var event : events) {
+                        if (event instanceof Map<?, ?> entry && entry.get("data") instanceof Map<?, ?> data
+                                && data.get("retrievalFallbacks") instanceof List<?> reasons) {
+                            reasons.forEach(reason -> fallbacks.add(String.valueOf(reason)));
+                        }
+                    }
+                }
                 if ("ABSTAIN".equals(item.expectedAction())) {
                     abstainExpected++;
                     // For STALE_DOC or CROSS_SCOPE or MISSING_FIELD, abstention requires noEvidence/abstention text and zero forbidden leaks
@@ -217,6 +293,7 @@ class RetrievalEvaluationV3IT {
                         "category", item.category(),
                         "expectedAction", item.expectedAction(),
                         "pass", casePass,
+                        "fallbacks", fallbacks,
                         "abstained", abstained,
                         "latencyMs", ms,
                         "contentPreview", content.length() > 160 ? content.substring(0, 160) + "…" : content

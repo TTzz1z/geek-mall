@@ -1,9 +1,30 @@
 <script setup lang="ts">
+import { ElButton } from 'element-plus/es/components/button/index'
+import { ElDialog } from 'element-plus/es/components/dialog/index'
+import { ElForm, ElFormItem } from 'element-plus/es/components/form/index'
+import { ElInput } from 'element-plus/es/components/input/index'
+import { ElInputNumber } from 'element-plus/es/components/input-number/index'
+import { ElOption, ElSelect } from 'element-plus/es/components/select/index'
+import { ElTable, ElTableColumn } from 'element-plus/es/components/table/index'
+import { ElLoadingDirective as vLoading } from 'element-plus/es/components/loading/index'
+import 'element-plus/es/components/button/style/css'
+import 'element-plus/es/components/dialog/style/css'
+import 'element-plus/es/components/form/style/css'
+import 'element-plus/es/components/form-item/style/css'
+import 'element-plus/es/components/input/style/css'
+import 'element-plus/es/components/input-number/style/css'
+import 'element-plus/es/components/loading/style/css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/option/style/css'
+import 'element-plus/es/components/select/style/css'
+import 'element-plus/es/components/table/style/css'
+import 'element-plus/es/components/table-column/style/css'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { PhArrowsClockwise as ArrowsClockwise } from '@phosphor-icons/vue'
 import { adminApi } from '../api'
+import MerchantWorkflow from './MerchantWorkflow.vue'
 import { isMerchantWorkspace } from '../rbac'
 import { useSessionStore } from '../session'
 import {
@@ -493,6 +514,13 @@ async function openDetail(kind: 'fulfillment' | 'order' | 'aftersale' | 'arbitra
   }
 }
 
+async function updateWorkflow(result: Record<string, unknown>) {
+  const caseNo = detailRecord.value?.aftersaleNo
+  if (!caseNo || (result.aftersaleNo && result.aftersaleNo !== caseNo)) return
+  detailRecord.value = { ...detailRecord.value, ...result }
+  await load()
+}
+
 async function openIntervene(row: any) {
   const path = isMerchant.value
     ? `/api/v1/merchant/fulfillments/${row.fulfillmentNo}`
@@ -960,7 +988,7 @@ onMounted(() => load(false))
               <label for="aftersale-approve-amount">审核金额覆盖（可选）</label>
               <el-input-number
                 id="aftersale-approve-amount"
-                v-model="approveAmount"
+                :model-value="approveAmount ?? undefined" @update:model-value="approveAmount = $event ?? null"
                 :min="0"
                 :step="0.01"
                 controls-position="right"
@@ -1131,6 +1159,7 @@ onMounted(() => load(false))
         </template>
 
         <template v-else-if="detailKind === 'aftersale'">
+          <MerchantWorkflow v-if="isMerchant && detailRecord.workflowStage" :key="detailRecord.aftersaleNo" :detail="detailRecord" @updated="updateWorkflow" />
           <dl class="detail-kv">
             <dt>售后单号</dt><dd class="mono">{{ detailRecord.aftersaleNo }}</dd>
             <dt>关联总订单号</dt><dd class="mono">{{ detailRecord.orderNo }}</dd>

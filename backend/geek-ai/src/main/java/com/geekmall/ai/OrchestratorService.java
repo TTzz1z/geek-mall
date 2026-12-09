@@ -106,13 +106,18 @@ public class OrchestratorService {
 
     public SseEmitter streamMessage(String conversationNo, String message, String sceneHint,
                                     AuthPrincipal user, String authorization, String requestId) {
+        return streamMessage(conversationNo, message, sceneHint, user, authorization, requestId, null);
+    }
+
+    SseEmitter streamMessage(String conversationNo, String message, String sceneHint,
+                             AuthPrincipal user, String authorization, String requestId, String analyticsSession) {
         if (message.length() > 2000) throw new BusinessException("AI40014", "消息超过长度限制");
         Map<String, Object> conv = loadConversation(conversationNo);
         if (((Number) conv.get("user_id")).longValue() != user.userId()) {
             throw new BusinessException("AI40302", "无权访问该会话");
         }
         SseEmitter emitter = new SseEmitter(120_000L);
-        var accepted = turns.accept(conv, user.userId(), requestId, message, sceneHint);
+        var accepted = turns.accept(conv, user.userId(), requestId, message, sceneHint, analyticsSession);
         String turnId = String.valueOf(accepted.get("id"));
         var active = new ActiveTurn(conversationNo, user.userId(), new TurnCancellation(), emitter,
                 new java.util.concurrent.atomic.AtomicLong());
@@ -145,10 +150,20 @@ public class OrchestratorService {
                                 throw new CancellationException();
                             }
                         }
-                    }, active.cancellation()).completePayload()));
-                    String terminal="CANCELLED".equals(result.get("status")) ? "turn.cancelled"
-                            : "RUNNING".equals(result.get("status")) ? "turn.running" : "message.complete";
-                    send(emitter,terminal,result);
+                    }, active.cancellation()).completePayload()), pending -> {
+                        active.cancellation().check();
+                        try {
+                            emitter.send(SseEmitter.event().comment("committing"));
+                        } catch (IOException error) {
+                            throw new CancellationException();
+                        }
+                    });
+                    String terminal = switch (String.valueOf(result.get("status"))) {
+                        case "CANCELLED" -> "turn.cancelled";
+                        case "RUNNING" -> "turn.running";
+                        default -> "message.complete";
+                    };
+                    send(emitter, terminal, result);
                     emitter.complete();
                 } catch (CancellationException e) {
                     telemetry.count("cancelled");
@@ -213,9 +228,14 @@ public class OrchestratorService {
 
     public Map<String, Object> postMessage(String conversationNo, String message, String sceneHint,
                                            AuthPrincipal user, String authorization, String requestId) {
+        return postMessage(conversationNo, message, sceneHint, user, authorization, requestId, null);
+    }
+
+    Map<String, Object> postMessage(String conversationNo, String message, String sceneHint,
+                                    AuthPrincipal user, String authorization, String requestId, String analyticsSession) {
         Map<String,Object> conv=loadConversation(conversationNo);
         if (((Number)conv.get("user_id")).longValue()!=user.userId()) throw new BusinessException("AI40302", "无权访问该会话");
-        var accepted=turns.accept(conv,user.userId(),requestId,message,sceneHint);
+        var accepted=turns.accept(conv,user.userId(),requestId,message,sceneHint,analyticsSession);
         return turns.execute(accepted, () -> {
             List<Map<String,Object>> events=new ArrayList<>();
             var result=telemetry.stage("turn", () -> processTurn(turns.snapshot(conv),message,sceneHint,user,authorization,events::addAll)).completePayload();
@@ -338,8 +358,6 @@ public class OrchestratorService {
         ConversationSlots.applyToolResults(turnSlots, toolResults);
         turns.checkOwnership();
         contextRoot.put(ConversationSlots.KEY_SLOTS, turnSlots);
-        jdbc.update("UPDATE ai_conversation SET context_json=?, updated_at=CURRENT_TIMESTAMP, scene=? WHERE id=?",
-                json(contextRoot), agent, convId);
 
         // RAG only for knowledge/policy turns — GUIDE search results must not be mixed with unrelated PRODUCT_SPU citations.
         boolean ranKnowledgeTool = toolResults.stream()
@@ -353,6 +371,9 @@ public class OrchestratorService {
             String scope = "AFTERSALE".equals(agent) ? "RULE" : "PRODUCT";
             HybridRagService.RetrievalAssessment assessment = telemetry.stage("rag",
                     () -> rag.retrieveWithAssessment(message, 3, scope));
+            if (!assessment.fallbacks().isEmpty()) {
+                sink.emit(List.of(event("citation", Map.of("status", "DEGRADED", "retrievalFallbacks", assessment.fallbacks()))));
+            }
             List<HybridRagService.Citation> retrieved = assessment.citations();
             if (retrieved.isEmpty()) {
                 noEvidence = true;
@@ -419,23 +440,38 @@ public class OrchestratorService {
 
         turns.checkOwnership();
         long assistantMsgId = turns.assistantMessageId();
-        jdbc.update("""
-                INSERT INTO ai_message(id,conversation_id,role,content,token_count,token_estimated,model_name,agent_code,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id
-                """, assistantMsgId, convId, "ASSISTANT", finalText, completion.completionTokens(),
-                completion.tokenUsageEstimated(), completion.modelName(), agent, Timestamp.from(Instant.now()));
-        finalText = jdbc.queryForObject("SELECT content FROM ai_message WHERE id=?",String.class,assistantMsgId);
-
-        for (Map<String, Object> c : citations) {
+        var recoveredAnswer = jdbc.queryForList("SELECT content FROM ai_message WHERE id=?", String.class, assistantMsgId);
+        String committedText = recoveredAnswer.isEmpty() ? finalText : recoveredAnswer.getFirst();
+        boolean shoppingAnswer = "USER".equals(user.audience()) && user.hasRole("USER")
+                && Set.of("GUIDE", "COMPARE", "PRODUCT_KNOWLEDGE").contains(agent)
+                && !noEvidence && confirmations.isEmpty()
+                && toolResults.stream().noneMatch(t -> "DENIED".equals(t.get("status")))
+                && (!citations.isEmpty() || !searchItems(toolResults).isEmpty()
+                    || toolResults.stream().anyMatch(t -> "SUCCESS".equals(t.get("status"))
+                            && Set.of("get_product_detail", "compare_products", "add_cart_item").contains(t.get("toolName"))))
+                && !(degraded && modelGateway.remoteConfigured())
+                && !committedText.isBlank() && !startsWithRefusal(committedText) && recoveredAnswer.isEmpty();
+        String finalAgent = agent;
+        turns.stageFinalAnswer(() -> {
+            if (cancellation != null) cancellation.check();
+            jdbc.update("UPDATE ai_conversation SET context_json=?, updated_at=CURRENT_TIMESTAMP, scene=? WHERE id=?",
+                    json(contextRoot), finalAgent, convId);
             jdbc.update("""
-                    INSERT INTO knowledge_citation(id,message_id,document_id,chunk_id,score)
-                    SELECT ?,?,?,?,? WHERE NOT EXISTS (
-                      SELECT 1 FROM knowledge_citation WHERE message_id=? AND document_id=? AND chunk_id=?)
-                    """, DistributedId.next(), assistantMsgId,
-                    ((Number) c.get("documentId")).longValue(),
-                    ((Number) c.get("chunkId")).longValue(),
-                    c.get("score"),assistantMsgId,c.get("documentId"),c.get("chunkId"));
-        }
+                    INSERT INTO ai_message(id,conversation_id,role,content,token_count,token_estimated,model_name,agent_code,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id
+                    """, assistantMsgId, convId, "ASSISTANT", committedText, completion.completionTokens(),
+                    completion.tokenUsageEstimated(), completion.modelName(), finalAgent, Timestamp.from(Instant.now()));
+            for (Map<String, Object> c : citations) {
+                jdbc.update("""
+                        INSERT INTO knowledge_citation(id,message_id,document_id,chunk_id,score)
+                        SELECT ?,?,?,?,? WHERE NOT EXISTS (
+                          SELECT 1 FROM knowledge_citation WHERE message_id=? AND document_id=? AND chunk_id=?)
+                        """, DistributedId.next(), assistantMsgId,
+                        ((Number) c.get("documentId")).longValue(), ((Number) c.get("chunkId")).longValue(),
+                        c.get("score"), assistantMsgId, c.get("documentId"), c.get("chunkId"));
+            }
+        }, shoppingAnswer ? String.valueOf(conv.get("conversation_no")) : null);
+        finalText = committedText;
 
         if (cancellation != null && (evidenceMissing || !finalText.equals(answerOutput.text()))) {
             sink.emit(List.of(event("message.reset", Map.of("content", finalText, "degraded", degraded,
@@ -953,12 +989,18 @@ public class OrchestratorService {
     private Map<String, Object> buildSearchArgs(String message) {
         Map<String, Object> args = new LinkedHashMap<>();
         String keyword = extractKeyword(message);
+        boolean precisePrice = FieldEvidenceGrounder.isLivePricingQuery(message);
+        if (precisePrice) {
+            String model = message.replaceFirst("(?i)(?:目前|最新|精确到元|当前|实时|现在|SKU\\s*报价|在售价格|售价|报价|价格|多少钱).*$", "")
+                    .replaceFirst("^请问", "").strip();
+            if (!model.isBlank()) keyword = model;
+        }
         Long categoryId = categoryIdForIntent(message, keyword);
         if (categoryId != null) {
             args.put("categoryId", categoryId);
             // Category is authoritative. Over-specific keywords (e.g. 「笔记本」) can miss catalog titles
             // like NovaBook that only sit in 轻薄本类目，导致推荐过窄或跑偏。
-            args.put("keyword", softKeywordForCategory(categoryId));
+            args.put("keyword", precisePrice ? keyword : softKeywordForCategory(categoryId));
         } else {
             args.put("keyword", keyword);
         }
@@ -1169,6 +1211,12 @@ public class OrchestratorService {
         return null;
     }
 
+    private static boolean startsWithRefusal(String answer) {
+        String first = answer.stripLeading().toLowerCase(Locale.ROOT);
+        return first.startsWith("我不能") || first.startsWith("我无法") || first.startsWith("抱歉")
+                || first.startsWith("i cannot") || first.startsWith("i can't") || first.startsWith("i’m sorry");
+    }
+
     private boolean hasLiveProductPrices(List<Map<String, Object>> toolResults) {
         for (Map<String, Object> tr : toolResults) {
             if (!"SUCCESS".equals(tr.get("status"))) continue;
@@ -1197,9 +1245,12 @@ public class OrchestratorService {
             sb.append('\n');
             if (d.get("skus") instanceof List<?> skus) {
                 for (Object so : skus) {
-                    if (so instanceof Map<?, ?> sku && sku.get("price") != null) {
+                    if (!(so instanceof Map<?, ?> sku)) continue;
+                    if (sku.get("status") != null && !"ENABLED".equals(sku.get("status"))) continue;
+                    Object price = sku.get("salePrice") == null ? sku.get("price") : sku.get("salePrice");
+                    if (price != null) {
                         sb.append("- SKU ").append(sku.get("skuCode") != null ? sku.get("skuCode") : sku.get("id"))
-                                .append("：¥").append(sku.get("price")).append('\n');
+                                .append("：¥").append(price).append('\n');
                     }
                 }
             }

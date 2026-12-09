@@ -18,7 +18,8 @@ const menus = [
   { title: '会员', url: '/pages/member/member' },
   { title: '消息', url: '/pages/messages/messages' },
   { title: '收货地址', url: '/pages/address/address' },
-  { title: '售后', url: '/pages/aftersales/aftersales' }
+  { title: '售后', url: '/pages/aftersales/aftersales' },
+  { title: '发票管理', url: '/pages/invoices/invoices' }
 ]
 
 async function refreshSession() {

@@ -1,4 +1,17 @@
 <script setup lang="ts">
+import { ElButton } from 'element-plus/es/components/button/index'
+import { ElInputNumber } from 'element-plus/es/components/input-number/index'
+import { ElOption, ElSelect } from 'element-plus/es/components/select/index'
+import { ElTable, ElTableColumn } from 'element-plus/es/components/table/index'
+import { ElLoadingDirective as vLoading } from 'element-plus/es/components/loading/index'
+import 'element-plus/es/components/button/style/css'
+import 'element-plus/es/components/input-number/style/css'
+import 'element-plus/es/components/loading/style/css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/option/style/css'
+import 'element-plus/es/components/select/style/css'
+import 'element-plus/es/components/table/style/css'
+import 'element-plus/es/components/table-column/style/css'
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { adminApi } from '../api'
@@ -108,7 +121,7 @@ onMounted(() => { meta(); load() })
       <article class="edit-panel">
         <h3>类目授权</h3>
         <div class="inline-create">
-          <el-select v-model="catForm.categoryId" filterable placeholder="类目" style="flex:1;min-width:0">
+          <el-select :model-value="catForm.categoryId ?? undefined" @update:model-value="catForm.categoryId = $event ?? null" filterable placeholder="类目" style="flex:1;min-width:0">
             <el-option v-for="c in categories" :key="c.id" :label="`${c.name} (${c.id})`" :value="c.id" />
           </el-select>
           <el-button type="primary" @click="grantCategory">授予</el-button>
@@ -133,7 +146,7 @@ onMounted(() => { meta(); load() })
       <article class="edit-panel">
         <h3>品牌授权</h3>
         <div class="inline-create">
-          <el-select v-model="brandForm.brandId" filterable placeholder="品牌" style="flex:1;min-width:0">
+          <el-select :model-value="brandForm.brandId ?? undefined" @update:model-value="brandForm.brandId = $event ?? null" filterable placeholder="品牌" style="flex:1;min-width:0">
             <el-option v-for="b in brands" :key="b.id" :label="`${b.name} (${b.id})`" :value="b.id" />
           </el-select>
           <el-button type="primary" @click="grantBrand">授予</el-button>

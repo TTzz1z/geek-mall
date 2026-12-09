@@ -10,14 +10,16 @@ groups:
           summary: "Geek Mall endpoint down"
           description: "{{ $labels.instance }} health probe failed"
       - alert: HighErrorRate
-        expr: sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) > 1
+        expr: |
+          (sum by (service) (rate(http_server_requests_seconds_count{job="spring-actuator",service!="gateway",status=~"5.."}[5m]))
+           or sum by (service) (rate(spring_cloud_gateway_requests_seconds_count{service="gateway",outcome="SERVER_ERROR"}[5m]))) > 1
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "HTTP 5xx rate elevated"
       - alert: AiServiceDown
-        expr: probe_success{instance="http://host.docker.internal:9011/actuator/health"} == 0
+        expr: probe_success{service="ai"} == 0
         for: 1m
         labels:
           severity: warning
@@ -58,3 +60,32 @@ groups:
           severity: warning
         annotations:
           summary: "Domain event delivery requires replay review"
+
+      - alert: ApplicationScrapeDown
+        expr: up{job="spring-actuator"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Application metrics scrape unavailable"
+      - alert: TradeHikariPending
+        expr: hikaricp_connections_pending{service="trade"} > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Trade requests are waiting for a database connection"
+      - alert: RabbitQueueBacklog
+        expr: rabbitmq_detailed_queue_messages_ready > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RabbitMQ queue has more than 100 ready messages"
+      - alert: MySQLRowLockContention
+        expr: mysql_global_status_innodb_row_lock_current_waits > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL transactions are waiting for row locks"

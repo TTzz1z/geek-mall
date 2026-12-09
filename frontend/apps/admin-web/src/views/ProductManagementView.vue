@@ -1,4 +1,30 @@
 <script setup lang="ts">
+import { ElButton } from 'element-plus/es/components/button/index'
+import { ElDialog } from 'element-plus/es/components/dialog/index'
+import { ElForm, ElFormItem } from 'element-plus/es/components/form/index'
+import { ElInput } from 'element-plus/es/components/input/index'
+import { ElInputNumber } from 'element-plus/es/components/input-number/index'
+import { ElOption, ElSelect } from 'element-plus/es/components/select/index'
+import { ElRadioButton, ElRadioGroup } from 'element-plus/es/components/radio/index'
+import { ElTable, ElTableColumn } from 'element-plus/es/components/table/index'
+import { ElUpload } from 'element-plus/es/components/upload/index'
+import { ElLoadingDirective as vLoading } from 'element-plus/es/components/loading/index'
+import 'element-plus/es/components/button/style/css'
+import 'element-plus/es/components/dialog/style/css'
+import 'element-plus/es/components/form/style/css'
+import 'element-plus/es/components/form-item/style/css'
+import 'element-plus/es/components/input/style/css'
+import 'element-plus/es/components/input-number/style/css'
+import 'element-plus/es/components/loading/style/css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/message-box/style/css'
+import 'element-plus/es/components/option/style/css'
+import 'element-plus/es/components/radio-button/style/css'
+import 'element-plus/es/components/radio-group/style/css'
+import 'element-plus/es/components/select/style/css'
+import 'element-plus/es/components/table/style/css'
+import 'element-plus/es/components/table-column/style/css'
+import 'element-plus/es/components/upload/style/css'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadRequestOptions } from 'element-plus'
@@ -599,7 +625,7 @@ onMounted(() => { load(); meta() })
 
       <footer v-if="isAdmin && !shopProductMode" class="product-admin-tools">
         <span>违规处置</span>
-        <el-input-number v-model="violationSpuId" :min="1" controls-position="right" size="small" />
+        <el-input-number :model-value="violationSpuId ?? undefined" @update:model-value="violationSpuId = $event ?? null" :min="1" controls-position="right" size="small" />
         <el-button size="small" type="danger" plain @click="violationOffSale">违规下架</el-button>
         <el-button size="small" plain @click="clearViolation">解除违规</el-button>
       </footer>

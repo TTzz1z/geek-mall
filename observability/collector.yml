@@ -1,0 +1,81 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 192
+    spike_limit_mib: 48
+  transform/redact:
+    error_mode: propagate
+    trace_statements:
+      - context: resource
+        statements:
+          - keep_keys(attributes, ["service.name"])
+          - set(attributes["service.name"], "ai") where attributes["service.name"] == "geek-ai"
+          - set(attributes["service.name"], "unknown") where attributes["service.name"] == nil or not IsMatch(attributes["service.name"], "^(gateway|auth-system|merchant-product|inventory-fulfillment|search-recommend|trade|member|marketing|aftersale|service-center|settlement|ai|redaction-probe)$")
+      - context: scope
+        statements:
+          - keep_keys(attributes, [])
+          - set(name, "geekmall")
+          - set(version, "")
+      - context: span
+        statements:
+          # Route templates, URL paths, SQL, baggage-derived keys and bodies are intentionally omitted.
+          - keep_keys(attributes, ["http.request.method", "http.response.status_code", "http.method", "http.status_code", "messaging.system", "messaging.operation", "messaging.operation.type"])
+          - delete_key(attributes, "http.request.method") where not IsMatch(attributes["http.request.method"], "^(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)$")
+          - delete_key(attributes, "http.method") where not IsMatch(attributes["http.method"], "^(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)$")
+          - delete_key(attributes, "http.response.status_code") where not IsInt(attributes["http.response.status_code"])
+          - delete_key(attributes, "http.status_code") where not IsInt(attributes["http.status_code"])
+          - delete_key(attributes, "messaging.system") where attributes["messaging.system"] != "rabbitmq"
+          - delete_key(attributes, "messaging.operation") where not IsMatch(attributes["messaging.operation"], "^(publish|send|receive|process|deliver|ack)$")
+          - delete_key(attributes, "messaging.operation.type") where not IsMatch(attributes["messaging.operation.type"], "^(publish|send|receive|process|deliver|ack|settle|create)$")
+          - set(name, "RabbitMQ publish") where attributes["messaging.system"] == "rabbitmq" and kind == SPAN_KIND_PRODUCER
+          - set(name, "RabbitMQ consume") where attributes["messaging.system"] == "rabbitmq" and (kind == SPAN_KIND_CONSUMER or kind == SPAN_KIND_CLIENT)
+          - set(name, "HTTP server") where kind == SPAN_KIND_SERVER
+          - set(name, "HTTP client") where kind == SPAN_KIND_CLIENT and attributes["messaging.system"] == nil
+          - set(name, "operation") where not IsMatch(name, "^(ai\\.agent\\.(turn|tool|planner|rag|answer)|RabbitMQ (publish|consume)|HTTP (server|client))$")
+          - set(status.message, "")
+          - set(trace_state, "")
+      - context: spanevent
+        statements:
+          - keep_keys(attributes, [])
+          - set(name, "event")
+  batch:
+    timeout: 1s
+    send_batch_size: 256
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+    timeout: 3s
+    sending_queue:
+      queue_size: 128
+    retry_on_failure:
+      max_interval: 10s
+      max_elapsed_time: 15s
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/redact, batch]
+      exporters: [otlp/tempo]

@@ -1,11 +1,20 @@
-server.port: ${SERVICE_CENTER_PORT:9009}
+server:
+  port: ${SERVICE_CENTER_PORT:9009}
+  error.include-message: never
+  tomcat.accesslog.pattern: '%h %t %m %U %s %b'
 spring:
   application.name: geek-service-center
   datasource:
     url: ${SERVICE_MYSQL_URL:jdbc:mysql://localhost:3306/geek_service?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
     username: ${MYSQL_USER:geek}
     password: ${MYSQL_PASSWORD:CHANGE_ME_MYSQL_PASSWORD}
+  task.scheduling.pool.size: 2
   flyway.locations: classpath:db/migration
+  data.redis:
+    host: ${REDIS_HOST:localhost}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    timeout: 2s
   rabbitmq:
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
@@ -15,6 +24,6 @@ spring:
 geek:
   auth.jwt-secret: ${JWT_SECRET:CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
   internal-key: ${INTERNAL_SERVICE_KEY:CHANGE_ME_INTERNAL_SERVICE_KEY}
-  trade-service-url: ${TRADE_SERVICE_URL:http://trade:9005}
-  aftersale-service-url: ${AFTERSALE_SERVICE_URL:http://aftersale:9008}
+  trade-service-url: ${TRADE_SERVICE_URL:}
+  aftersale-service-url: ${AFTERSALE_SERVICE_URL:}
 management.endpoints.web.exposure.include: health,info,prometheus

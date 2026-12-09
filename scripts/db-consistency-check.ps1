@@ -45,20 +45,34 @@ function Read-DotEnvValue([string]$envPath, [string]$key) {
 $dotEnvPath = Join-Path $RepoRoot '.env'
 $resolvedUser = if ($MysqlUser) {
   $MysqlUser
-} elseif ($env:MYSQL_USER) {
-  $env:MYSQL_USER
+} elseif ($env:MYSQL_AUDIT_USER) {
+  $env:MYSQL_AUDIT_USER
 } else {
-  $v = Read-DotEnvValue $dotEnvPath 'MYSQL_USER'
-  if ($v) { $v } else { 'geek' }
+  $auditU = Read-DotEnvValue $dotEnvPath 'MYSQL_AUDIT_USER'
+  if ($auditU) {
+    $auditU
+  } elseif ($env:MYSQL_USER) {
+    $env:MYSQL_USER
+  } else {
+    $v = Read-DotEnvValue $dotEnvPath 'MYSQL_USER'
+    if ($v) { $v } else { 'geek' }
+  }
 }
 
 $resolvedPassword = if ($MysqlPassword) {
   $MysqlPassword
-} elseif ($env:MYSQL_PASSWORD) {
-  $env:MYSQL_PASSWORD
+} elseif ($env:MYSQL_AUDIT_PASSWORD) {
+  $env:MYSQL_AUDIT_PASSWORD
 } else {
-  $v = Read-DotEnvValue $dotEnvPath 'MYSQL_PASSWORD'
-  if ($v) { $v } else { 'geek_local_password' }
+  $auditP = Read-DotEnvValue $dotEnvPath 'MYSQL_AUDIT_PASSWORD'
+  if ($auditP) {
+    $auditP
+  } elseif ($env:MYSQL_PASSWORD) {
+    $env:MYSQL_PASSWORD
+  } else {
+    $v = Read-DotEnvValue $dotEnvPath 'MYSQL_PASSWORD'
+    if ($v) { $v } else { 'geek_local_password' }
+  }
 }
 
 $results = @()

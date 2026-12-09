@@ -2,6 +2,7 @@ package com.geekmall.product;
 
 import com.geekmall.common.api.ApiResponse;
 import com.geekmall.common.security.AuthPrincipal;
+import com.geekmall.common.security.InternalServiceAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -24,8 +25,8 @@ import java.util.Map;
 @RequestMapping("/api/v1")
 class ProductController {
     private final ProductService service;
-    private final String internalKey;
-    ProductController(ProductService service,@Value("${geek.internal-key}")String internalKey){this.service=service;this.internalKey=internalKey;}
+    private final InternalServiceAccess.Verifier internalAccess;
+    ProductController(ProductService service,@Value("${geek.internal-key}")String internalKey){this.service=service;this.internalAccess=InternalServiceAccess.verifier(internalKey);}
     @GetMapping("/products/categories/tree") ApiResponse<List<Map<String,Object>>> categories(HttpServletRequest r){return ok(service.categories(),r);}
     @GetMapping("/products/brands") ApiResponse<List<Map<String,Object>>> brands(@RequestParam(required=false)Long categoryId,HttpServletRequest r){return ok(service.brands(categoryId),r);}
     @GetMapping("/products/categories/{categoryId}/attributes") ApiResponse<List<Map<String,Object>>> attributes(@PathVariable long categoryId,HttpServletRequest r){return ok(service.attributeTemplates(categoryId),r);}
@@ -99,8 +100,8 @@ class ProductController {
     @PostMapping("/admin/search/reindex") @PreAuthorize("hasRole('SYSTEM_ADMIN')") ApiResponse<Map<String,Integer>> reindex(HttpServletRequest r){return ok(Map.of("queued",service.reindexAll()),r);}
     @PostMapping("/admin/products/search/reindex") @PreAuthorize("hasRole('SYSTEM_ADMIN')") ApiResponse<Map<String,Integer>> productReindex(HttpServletRequest r){return ok(Map.of("queued",service.reindexAll()),r);}
     @PostMapping("/admin/products/outbox/retry") @PreAuthorize("hasRole('SYSTEM_ADMIN')") ApiResponse<Map<String,Integer>> retry(HttpServletRequest r){return ok(Map.of("retried",service.retryOutbox()),r);}
-    @GetMapping("/products/internal/search-documents") ApiResponse<List<Map<String,Object>>> searchDocuments(@RequestHeader("X-Internal-Key")String key,HttpServletRequest r){if(!internalKey.equals(key))throw new com.geekmall.common.api.BusinessException("AU40304","内部服务凭证无效");return ok(service.allSearchDocuments(),r);}
-    @PostMapping("/internal/products/sku-snapshots") ApiResponse<List<Map<String,Object>>> skuSnapshots(@RequestHeader("X-Internal-Key")String key,@RequestBody List<Long> skuIds,HttpServletRequest r){if(!internalKey.equals(key))throw new com.geekmall.common.api.BusinessException("AU40304","内部服务凭证无效");return ok(service.skuSnapshots(skuIds),r);}
+    @GetMapping("/products/internal/search-documents") ApiResponse<List<Map<String,Object>>> searchDocuments(@RequestHeader("X-Internal-Key")String key,HttpServletRequest r){internalAccess.require(key);return ok(service.allSearchDocuments(),r);}
+    @PostMapping("/internal/products/sku-snapshots") ApiResponse<List<Map<String,Object>>> skuSnapshots(@RequestHeader("X-Internal-Key")String key,@RequestBody List<Long> skuIds,HttpServletRequest r){internalAccess.require(key);return ok(service.skuSnapshots(skuIds),r);}
 
     private static <T> ApiResponse<T> ok(T data,HttpServletRequest r){return ApiResponse.success(data,id(r));} private static String id(HttpServletRequest r){return String.valueOf(r.getAttribute("requestId"));}
     record ProductRequest(@NotBlank @Size(max=255)String title,@Size(max=500)String subtitle,@NotNull Long categoryId,@NotNull Long brandId,@NotBlank String coverUrl,String descriptionHtml,String packageList,String serviceDesc,@NotEmpty List<SkuRequest> skus,List<AttrValue> attributes){}

@@ -1,3 +1,24 @@
+export interface InvoiceEligibility {
+  orderNo: string
+  subOrderNo: string
+  merchantId: number
+  currency: string
+  eligibleAmount: string | number
+  eligible: boolean
+  reason?: string
+}
+
+export interface InvoiceApplication {
+  applicationNo: string
+  orderNo: string
+  subOrderNo?: string
+  merchantId?: number
+  amount: string | number
+  currency?: string
+  status: string
+  createdAt?: string
+}
+
 export interface ApiResponse<T> {
   code: string
   message: string

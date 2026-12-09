@@ -1,16 +1,34 @@
 package com.geekmall.trade;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.geekmall.common.api.BusinessException;
-import org.h2.jdbcx.JdbcDataSource;
+import com.geekmall.common.security.AnalyticsActorKeys;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -23,11 +41,16 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class DirectBuyNowCheckoutTest {
+    private static final String SESSION = "89b993e4-c099-4dff-8578-1d840af717fe";
+    private static final String ANALYTICS_SECRET = "test-analytics-secret";
+    private HikariDataSource pool;
     private JdbcTemplate jdbc;
     private DataSourceTransactionManager txManager;
     private ObjectMapper mapper;
@@ -39,13 +62,17 @@ class DirectBuyNowCheckoutTest {
     private CheckoutService checkoutService;
     private OrderService orderService;
     private PaymentService paymentService;
+    private CheckoutAttributionClient attributionClient;
 
     @BeforeEach
     void setUp() {
-        var ds = new JdbcDataSource();
-        ds.setURL("jdbc:h2:mem:buy_now_" + UUID.randomUUID() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
-        jdbc = new JdbcTemplate(ds);
-        txManager = new DataSourceTransactionManager(ds);
+        var config = new HikariConfig();
+        config.setJdbcUrl("jdbc:h2:mem:buy_now_" + UUID.randomUUID() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE");
+        config.setMaximumPoolSize(1);
+        pool = new HikariDataSource(config);
+        jdbc = new JdbcTemplate(pool);
+        txManager = new DataSourceTransactionManager(pool);
+        new TradeApplication().tradeJdbcTransactions().customize(txManager);
         mapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
@@ -78,7 +105,9 @@ class DirectBuyNowCheckoutTest {
                     result_order_no VARCHAR(64) NULL,
                     expires_at TIMESTAMP NOT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    consumed_at TIMESTAMP NULL
+                    consumed_at TIMESTAMP NULL,
+                    preview_id VARCHAR(36), actor_key VARCHAR(46), session_key VARCHAR(36),
+                    ai_turn_id VARCHAR(255), exposure_id VARCHAR(255)
                 );
                 CREATE TABLE trade_idempotency (
                     idempotency_key VARCHAR(96) NOT NULL,
@@ -107,7 +136,9 @@ class DirectBuyNowCheckoutTest {
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     paid_at TIMESTAMP NULL,
-                    closed_at TIMESTAMP NULL
+                    closed_at TIMESTAMP NULL,
+                    preview_id VARCHAR(36), actor_key VARCHAR(46), session_key VARCHAR(36),
+                    ai_turn_id VARCHAR(255), exposure_id VARCHAR(255)
                 );
                 CREATE TABLE trade_sub_order (
                     id BIGINT PRIMARY KEY,
@@ -316,11 +347,122 @@ class DirectBuyNowCheckoutTest {
 
         TradeTasks tasks = new TradeTasks(jdbc, 120);
         TradeEventStore events = new TradeEventStore(jdbc, mapper);
-        cartService = new CartService(jdbc, products, inventory, mapper);
-        checkoutService = new CheckoutService(jdbc, cartService, products, inventory, marketing, member, mapper, 900);
+        cartService = spy(new CartService(jdbc, products, inventory, mapper));
+        attributionClient = spy(new CheckoutAttributionClient("", "", "fixture", ANALYTICS_SECRET));
+        var checkout = new CheckoutService(jdbc, cartService, products, inventory, marketing, member, mapper,
+                attributionClient, events, txManager, 900);
+        var proxy = new ProxyFactory(checkout);
+        proxy.setProxyTargetClass(true);
+        proxy.addAdvice(new TransactionInterceptor(txManager, new AnnotationTransactionAttributeSource(false)));
+        checkoutService = (CheckoutService) proxy.getProxy();
         orderService = new OrderService(jdbc, checkoutService, inventory, events, mapper, txManager, marketing, member, tasks, 1800);
         paymentService = new PaymentService(jdbc, txManager, new UnavailableRealPaymentAdapters(List.of(new SimulatedPaymentChannelAdapter(jdbc))),
                 inventory, events, tasks, "GEEK-MALL", "secret");
+    }
+
+    @AfterEach
+    void closePool() {
+        if (pool != null) pool.close();
+    }
+
+    @Test
+    void delayedProductSnapshotHoldsZeroConnectionsAndKeepsTheCapturedCartSelection() throws Exception {
+        cartService.add(4L, new CartController.AddItem(11001L, 2));
+        long cartItemId = jdbc.queryForObject("SELECT id FROM trade_cart_item", Long.class);
+        var request = new CheckoutController.PreviewRequest(List.of(cartItemId), 81004L, null, null,
+                null, null, "EXPRESS", null, 0);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        List<SkuSnapshot> capturedSkus = products.snapshots(List.of(11001L));
+        when(products.snapshots(List.of(11001L))).thenAnswer(call -> {
+            try {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                assertThat(TransactionSynchronizationManager.hasResource(pool)).isFalse();
+            } finally {
+                reached.countDown();
+            }
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return capturedSkus;
+        });
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var preview = executor.submit(() -> checkoutService.preview(4L, request));
+            Instant releasedAt;
+            try {
+                assertThat(reached.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(pool.getHikariPoolMXBean().getActiveConnections()).isZero();
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM trade_checkout_snapshot", Integer.class)).isZero();
+                jdbc.update("UPDATE trade_cart_item SET quantity=3 WHERE id=?", cartItemId);
+                releasedAt = Instant.now();
+            } finally {
+                release.countDown();
+            }
+            CheckoutPayload result = preview.get(5, TimeUnit.SECONDS);
+            assertThat(result.items().getFirst().quantity()).isEqualTo(2);
+            verify(cartService, times(1)).selectedRows(4L, List.of(cartItemId));
+            Instant createdAt = jdbc.queryForObject("SELECT created_at FROM trade_checkout_snapshot", Timestamp.class).toInstant();
+            assertThat(createdAt).isAfterOrEqualTo(releasedAt.truncatedTo(ChronoUnit.MILLIS));
+            assertThat(result.expiresAt()).isEqualTo(createdAt.plusSeconds(900));
+            assertThat(checkoutService.preview(4L, request).items().getFirst().quantity()).isEqualTo(3);
+        }
+    }
+
+    @Test
+    void previewRejectsAnAmbientTransactionAndRollsBackWhenTheOutboxInsertFails() {
+        var request = directRequest(null);
+        assertThatThrownBy(() -> new TransactionTemplate(txManager)
+                .execute(status -> checkoutService.preview(4L, request, SESSION)))
+                .isInstanceOf(IllegalTransactionStateException.class);
+        verify(member, never()).address(4L, 81004L);
+
+        jdbc.execute("ALTER TABLE event_outbox ADD CONSTRAINT reject_preview CHECK (event_type <> 'trade.checkout.previewed.v1')");
+        assertThatThrownBy(() -> checkoutService.preview(4L, request, SESSION))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM trade_checkout_snapshot", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM event_outbox", Integer.class)).isZero();
+        verify(cartService, never()).selectedRows(4L, null);
+    }
+
+    @Test
+    void paymentUsesOnlyTheConsumedSnapshotsAttributionAndEmitsOneConversion() throws Exception {
+        var refs = new CheckoutController.AttributionRequest("TURN1", "UNVERIFIED");
+        String actorKey = AnalyticsActorKeys.user(ANALYTICS_SECRET.getBytes(StandardCharsets.UTF_8), 4L);
+        when(attributionClient.verify(4L, SESSION, refs)).thenReturn(
+                new CheckoutAttribution("preview-1", actorKey, SESSION, "TURN1", null));
+        CheckoutPayload preview = checkoutService.preview(4L, directRequest(refs), SESSION);
+        checkoutService.preview(4L, directRequest(null), null);
+        JsonNode previewEvent = mapper.readTree(jdbc.queryForObject("""
+                SELECT payload_json FROM event_outbox WHERE event_type='trade.checkout.previewed.v1' AND aggregate_id='preview-1'
+                """, String.class));
+        JsonNode telemetry = previewEvent.path("payload");
+        assertThat(previewEvent.path("aggregateId").asText()).isEqualTo("preview-1").isNotEqualTo(preview.checkoutToken());
+        assertThat(telemetry).isEqualTo(mapper.readTree("""
+                {"previewId":"preview-1","actorKey":"%s","sessionKey":"%s","checkoutSource":"BUY_NOW","source":"LIVE","aiTurnId":"TURN1"}
+                """.formatted(actorKey, SESSION)));
+        assertThat(mapper.readTree(jdbc.queryForObject("""
+                SELECT payload_json FROM event_outbox WHERE event_type='trade.checkout.previewed.v1' AND aggregate_id<>'preview-1'
+                """, String.class)).path("payload").path("sessionKey").isNull()).isTrue();
+        Map<String, Object> order = orderService.create(4L,
+                new OrderController.CreateOrder(preview.checkoutToken(), 81004L, Map.of()), "attributed-order");
+        var pay = paymentService.create(4L, new PaymentController.CreatePayment((String) order.get("orderNo"), "SIMULATED"));
+        String paymentNo = (String) pay.get("paymentNo");
+        paymentService.simulate(4L, paymentNo);
+        paymentService.simulate(4L, paymentNo);
+
+        JsonNode paymentEvent = mapper.readTree(jdbc.queryForObject("""
+                SELECT payload_json FROM event_outbox WHERE event_type='payment.payment.succeeded.v1' AND aggregate_id=?
+                """, String.class, paymentNo));
+        JsonNode payment = paymentEvent.path("payload");
+        assertThat(payment.path("orderNo").asText()).isEqualTo(order.get("orderNo"));
+        assertThat(payment.path("channel").asText()).isEqualTo("SIMULATED");
+        assertThat(payment.path("amount").decimalValue()).isEqualByComparingTo("85.00");
+        assertThat(payment.path("attribution")).isEqualTo(mapper.readTree("""
+                {"previewId":"preview-1","actorKey":"%s","sessionKey":"%s","source":"LIVE","aiTurnId":"TURN1"}
+                """.formatted(actorKey, SESSION)));
+    }
+
+    private static CheckoutController.PreviewRequest directRequest(CheckoutController.AttributionRequest refs) {
+        return new CheckoutController.PreviewRequest(null, 81004L, null, null, null, null, "EXPRESS", null, 0,
+                "BUY_NOW", new CheckoutController.DirectItemRequest(11001L, 1), null, refs);
     }
 
     @Test
@@ -473,5 +615,8 @@ class DirectBuyNowCheckoutTest {
         paymentService.returnLatePayment(paymentNo);
         Map<String, Object> paymentAfter = paymentService.payment(4L, paymentNo);
         assertThat(paymentAfter).containsEntry("status", "LATE_RETURNED");
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM event_outbox WHERE event_type='payment.payment.succeeded.v1'
+                """, Integer.class)).isZero();
     }
 }

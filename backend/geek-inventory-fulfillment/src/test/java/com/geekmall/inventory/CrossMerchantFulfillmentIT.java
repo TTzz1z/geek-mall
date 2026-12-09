@@ -243,7 +243,7 @@ class CrossMerchantFulfillmentIT {
             var headFlyway = Flyway.configure().dataSource(ds).locations("filesystem:" + migrationDir).load();
             assertThat(headFlyway.migrate().migrationsExecuted).isPositive();
             headFlyway.validate();
-            assertThat(headFlyway.info().current().getVersion().getVersion()).isEqualTo("7");
+            assertThat(headFlyway.info().current().getVersion().getVersion()).isEqualTo("8");
 
             // Now merchant 2002 can also create a fulfillment on the same order_no & warehouse_id=9001
             jdbc.update("""

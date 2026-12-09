@@ -1,15 +1,53 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { PhFileText as FileText } from '@phosphor-icons/vue'
-import { userApi, type InvoiceApplication, type InvoiceTitle } from '../api/user'
+import type { InvoiceApplication, InvoiceEligibility } from '@geek-mall/api-types'
+import { formatCny, invoiceStatusLabel, newUuid } from '@geek-mall/shared-utils'
+import { userApi, type InvoiceTitle } from '../api/user'
 
 const loading = ref(true)
 const error = ref('')
 const titles = ref<InvoiceTitle[]>([])
 const invoices = ref<InvoiceApplication[]>([])
 const titleForm = reactive({ titleType: 'PERSONAL', title: '', taxNo: '' })
-const applyForm = reactive({ orderNo: '', titleId: 0, amount: 0 })
+const applyForm = reactive({ orderNo: '', titleId: 0, subOrderNo: '' })
+const eligibility = ref<InvoiceEligibility[]>([])
+const eligibilityState = ref<'idle' | 'loading' | 'loaded'>('idle')
+const eligibilityError = ref('')
+const checkedOrder = ref('')
+const selected = computed(() => eligibility.value.find(row => row.eligible && row.subOrderNo === applyForm.subOrderNo))
+let eligibilityRequest = 0
+let pending: { signature: string; key: string } | undefined
+
+watch(() => applyForm.orderNo, () => {
+  eligibilityRequest++
+  eligibility.value = []
+  eligibilityState.value = 'idle'
+  eligibilityError.value = ''
+  checkedOrder.value = ''
+  applyForm.subOrderNo = ''
+})
+
+async function checkEligibility() {
+  const orderNo = applyForm.orderNo.trim()
+  if (!orderNo) return
+  const request = ++eligibilityRequest
+  eligibilityState.value = 'loading'
+  eligibilityError.value = ''
+  try {
+    const rows = await userApi.invoiceEligibility(orderNo)
+    if (request !== eligibilityRequest) return
+    eligibility.value = rows
+    checkedOrder.value = orderNo
+    applyForm.subOrderNo = rows.find(row => row.eligible)?.subOrderNo || ''
+    eligibilityState.value = 'loaded'
+  } catch (reason) {
+    if (request !== eligibilityRequest) return
+    eligibilityError.value = reason instanceof Error ? reason.message : '无法查询可开票子订单'
+    eligibilityState.value = 'idle'
+  }
+}
 const saving = ref(false)
 
 async function load() {
@@ -44,15 +82,16 @@ async function saveTitle() {
 }
 
 async function apply() {
+  if (saving.value || !selected.value || checkedOrder.value !== applyForm.orderNo.trim()) return
+  const body = { orderNo: checkedOrder.value, titleId: applyForm.titleId, subOrderNo: selected.value.subOrderNo }
+  const signature = JSON.stringify(body)
+  if (pending?.signature !== signature) pending = { signature, key: newUuid() }
   saving.value = true
+  error.value = ''
   try {
-    await userApi.applyInvoice({
-      orderNo: applyForm.orderNo,
-      titleId: applyForm.titleId,
-      amount: Number(applyForm.amount)
-    })
+    await userApi.applyInvoice(body, pending.key)
+    pending = undefined
     applyForm.orderNo = ''
-    applyForm.amount = 0
     await load()
   } catch (e) {
     error.value = e instanceof Error ? e.message : '开票失败'
@@ -102,18 +141,30 @@ onMounted(load)
         <h2>开票申请</h2>
         <form class="user-form account-form" @submit.prevent="apply">
           <label>订单号<input v-model="applyForm.orderNo" required /></label>
+          <button type="button" :disabled="!applyForm.orderNo.trim() || eligibilityState === 'loading'" @click="checkEligibility">
+            {{ eligibilityState === 'loading' ? '查询中…' : '查询可开票子订单' }}
+          </button>
+          <label>开票子订单
+            <select v-model="applyForm.subOrderNo" data-testid="invoice-suborder" required :disabled="eligibilityState !== 'loaded'">
+              <option value="">选择子订单</option>
+              <option v-for="row in eligibility" :key="row.subOrderNo" :value="row.subOrderNo" :disabled="!row.eligible">
+                {{ row.subOrderNo }} · {{ row.eligible ? formatCny(row.eligibleAmount) : row.reason || '暂不可开票' }}
+              </option>
+            </select>
+          </label>
+          <p v-if="eligibilityError" class="inline-error" role="alert">{{ eligibilityError }}</p>
+          <p v-else-if="eligibilityState === 'loaded' && !eligibility.some(row => row.eligible)" role="status">暂无可开票子订单</p>
           <label>抬头
             <select v-model.number="applyForm.titleId" required>
               <option v-for="t in titles" :key="t.titleId" :value="t.titleId">{{ t.title }}</option>
             </select>
           </label>
-          <label>金额<input v-model.number="applyForm.amount" type="number" min="0.01" step="0.01" required /></label>
-          <button type="submit" :disabled="saving || !titles.length">提交开票</button>
+          <button type="submit" :disabled="saving || !selected || !applyForm.titleId">提交开票</button>
         </form>
         <div v-if="invoices.length" class="simple-list soft">
           <article v-for="inv in invoices" :key="inv.applicationNo">
             <strong>{{ inv.applicationNo }}</strong>
-            <span>{{ inv.orderNo }} · ¥{{ inv.amount }} · {{ inv.status }}</span>
+            <span>{{ inv.subOrderNo || inv.orderNo }} · {{ formatCny(inv.amount) }} · {{ invoiceStatusLabel(inv.status) }}</span>
           </article>
         </div>
       </section>

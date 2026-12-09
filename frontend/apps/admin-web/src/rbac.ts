@@ -20,6 +20,7 @@ export const merchantMenus: AdminMenu[] = [
 
 /** 仅平台账号可进的路由（商家即使权限码重合也不可进） */
 export const platformOnlyPaths = new Set([
+  '/invoices',
   '/merchants',
   '/merchant-auth',
   '/flagship-certs',
@@ -50,6 +51,7 @@ export const adminMenus: AdminMenu[] = [
   { path: '/orders', label: '订单履约', permission: 'merchant:order:view' },
   { path: '/marketing', label: '营销与秒杀', permission: 'cms:page:edit' },
   { path: '/settlements', label: '商家结算', permission: 'merchant:settlement:view' },
+  { path: '/invoices', label: '发票队列', permission: 'invoice:read:any' },
   { path: '/service-tickets', label: '客服工单', permission: 'system:user:view' },
   { path: '/aftersales', label: '售后审核', permission: 'merchant:order:view' },
   { path: '/arbitrations', label: '平台仲裁', permission: 'system:user:view' },

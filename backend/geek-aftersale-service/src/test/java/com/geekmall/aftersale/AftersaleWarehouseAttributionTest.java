@@ -80,6 +80,12 @@ class AftersaleWarehouseAttributionTest {
                 )
                 """);
 
+        org.springframework.jdbc.datasource.init.ResourceDatabasePopulator migration =
+                new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                        new org.springframework.core.io.ClassPathResource("db/migration/V4__round2_exchange_repair_workflow.sql"));
+        migration.execute(dataSource);
+        jdbc.execute("CREATE TABLE aftersale_order_item_lock (order_item_id BIGINT PRIMARY KEY)");
+
         TradeOrderClient stubTradeOrders = new TradeOrderClient("http://localhost:9005", INTERNAL_KEY);
         aftersaleController = new AftersaleController(jdbc, mapper, stubTradeOrders, txManager);
         AftersaleInternalController internalController = new AftersaleInternalController(aftersaleController, INTERNAL_KEY);
@@ -294,6 +300,9 @@ class AftersaleWarehouseAttributionTest {
                 INSERT INTO aftersale_order(id,aftersale_no,order_no,order_item_id,user_id,merchant_id,type,quantity,reason,status,requested_amount,approved_amount,snapshot_json,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,'质量问题',?,100.00,100.00,'{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
                 """, id, no, orderNo, orderItemId, userId, merchantId, type, quantity, status);
+        if (AftersaleWorkflow.applies(type)) {
+            jdbc.update("UPDATE aftersale_order SET workflow_stage='LEGACY_PENDING' WHERE id=?", id);
+        }
     }
 
     private String statusOf(String no) {

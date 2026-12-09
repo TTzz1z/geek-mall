@@ -41,6 +41,6 @@ final class TurnCancellation {
     private void closeStream() {
         Closeable body = stream.getAndSet(null);
         if (body == null) return;
-        try { body.close(); } catch (IOException ignored) {}
+        try { body.close(); } catch (IOException | RuntimeException ignored) {}
     }
 }

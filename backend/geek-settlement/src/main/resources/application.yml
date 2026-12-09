@@ -15,5 +15,7 @@ spring:
 geek:
   auth.jwt-secret: ${JWT_SECRET:CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
   internal-key: ${INTERNAL_SERVICE_KEY:CHANGE_ME_INTERNAL_SERVICE_KEY}
+  trade-service-url: ${TRADE_SERVICE_URL:http://localhost:9005}
+  marketing-service-url: ${MARKETING_SERVICE_URL:http://localhost:9007}
   commission-rate: ${COMMISSION_RATE:0.05}
 management.endpoints.web.exposure.include: health,info,prometheus

@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { createAnalyticsSession } from '@geek-mall/shared-utils'
 import { computed, ref } from 'vue'
 import type { AuthPrincipal, TokenPair } from '@geek-mall/api-types'
 
@@ -9,6 +10,7 @@ export const SESSION_BROADCAST_CHANNEL = 'geek.admin.session'
 export const LOGOUT_SIGNAL_STORAGE_KEY = 'geek.admin.session.logout'
 export const CSRF_COOKIE_NAME = 'geek_csrf'
 
+export const adminAnalytics = createAnalyticsSession('admin')
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080'
 
 // Volatile in-memory fallback for cross-origin local Vite dev only (never persisted to Web Storage).
@@ -120,7 +122,8 @@ function postRemoteLogout(accessToken: string | null, refreshToken: string | nul
   if (typeof fetch !== 'function') return
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Client-Type': 'WEB'
+    'X-Client-Type': 'WEB',
+    'X-Analytics-Session-Id': adminAnalytics.id('')
   }
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     headers['X-Request-Id'] = crypto.randomUUID()
@@ -151,6 +154,7 @@ export const useSessionStore = defineStore('session', () => {
   let syncBound = false
 
   function handleRemoteLogout() {
+    adminAnalytics.rotate()
     memoryAccessToken = null
     memoryRefreshToken = null
     scrubLegacyTokenStorage()
@@ -256,6 +260,7 @@ export const useSessionStore = defineStore('session', () => {
     const prevAccess = memoryAccessToken
     const prevRefresh = memoryRefreshToken
     const csrf = readCsrfCookie()
+    adminAnalytics.rotate()
     const hadSession = Boolean(principal.value || prevAccess || prevRefresh || csrf)
 
     memoryAccessToken = null
@@ -273,7 +278,9 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   async function hydrate(fetchImpl: typeof fetch = fetch): Promise<AuthPrincipal | null> {
-    const headers: Record<string, string> = { 'X-Client-Type': 'WEB' }
+    const headers: Record<string, string> = {
+      'X-Client-Type': 'WEB', 'X-Analytics-Session-Id': analyticsSessionId()
+    }
     if (memoryAccessToken) {
       headers.Authorization = `Bearer ${memoryAccessToken}`
     }
@@ -303,8 +310,13 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
+  function analyticsSessionId() {
+    return adminAnalytics.id(String(principal.value?.userId ?? ''))
+  }
+
   return {
     principal,
+    analyticsSessionId,
     permissions,
     getAccessToken,
     getRefreshToken,

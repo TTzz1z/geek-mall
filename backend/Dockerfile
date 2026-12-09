@@ -19,7 +19,7 @@ COPY . .
 ARG MODULE
 RUN mvn -q -B -pl ${MODULE} -am package -DskipTests && cp ${MODULE}/target/${MODULE}-*.jar /workspace/app.jar
 
-FROM eclipse-temurin:21-jre-jammy
+FROM mcr.microsoft.com/openjdk/jdk:21-ubuntu
 RUN useradd --system --uid 10001 geek
 USER geek
 WORKDIR /app

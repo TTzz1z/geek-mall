@@ -1,5 +1,5 @@
 import type { CartSummary, CheckoutPayload, PaymentInfo, TradeOrderDetail, TradeOrderSummary } from '@geek-mall/api-types'
-import { mallApi } from '../api'
+import { checkoutAttribution, mallApi } from '../api'
 
 export interface CheckoutPreviewRequest {
   source?: 'CART' | 'BUY_NOW'
@@ -21,7 +21,12 @@ export const tradeApi = {
   updateCart: (id: number, body: { quantity?: number; selected?: boolean }) => mallApi.request<CartSummary>(`/api/v1/trade/cart/items/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteCart: (id: number) => mallApi.request<CartSummary>(`/api/v1/trade/cart/items/${id}`, { method: 'DELETE' }),
   mergeCart: (items: Array<{ skuId: number; quantity: number }>) => mallApi.request<CartSummary>('/api/v1/trade/cart/merge', { method: 'POST', body: JSON.stringify({ items }) }),
-  preview: (body: CheckoutPreviewRequest) => mallApi.request<CheckoutPayload>('/api/v1/trade/checkout/preview', { method: 'POST', body: JSON.stringify(body) }),
+  preview: (body: CheckoutPreviewRequest) => {
+    const attribution = checkoutAttribution()
+    return mallApi.request<CheckoutPayload>('/api/v1/trade/checkout/preview', {
+      method: 'POST', body: JSON.stringify({ ...body, ...(Object.keys(attribution).length ? { attribution } : {}) })
+    })
+  },
   confirm: (checkoutToken: string) => mallApi.request<CheckoutPayload>('/api/v1/trade/checkout/confirm', { method: 'POST', body: JSON.stringify({ checkoutToken }) }),
   createOrder: (body: { checkoutToken: string; addressId: number | null; remarkByShop: Record<string, string> }, idempotencyKey: string) => mallApi.request<TradeOrderDetail>('/api/v1/trade/orders', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) }),
   orders: (status = '') => mallApi.request<TradeOrderSummary[]>(`/api/v1/trade/orders${status ? `?status=${encodeURIComponent(status)}` : ''}`),

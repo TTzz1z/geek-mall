@@ -17,11 +17,24 @@ import java.util.List;
 @PreAuthorize("hasRole('USER')")
 class CheckoutController {
     private final CheckoutService service;CheckoutController(CheckoutService service){this.service=service;}
-    @PostMapping("/preview") ApiResponse<CheckoutPayload> preview(@Valid @RequestBody PreviewRequest body,@AuthenticationPrincipal AuthPrincipal p,HttpServletRequest r){return ok(service.preview(p.userId(),body),r);}
+    @PostMapping("/preview")
+    ApiResponse<CheckoutPayload> preview(@Valid @RequestBody PreviewRequest body,
+                                         @AuthenticationPrincipal AuthPrincipal p,
+                                         @RequestHeader(value = "X-Analytics-Session-Id", required = false) String session,
+                                         HttpServletRequest r) {
+        return ok(service.preview(p.userId(), body, session), r);
+    }
     @PostMapping("/confirm") ApiResponse<CheckoutPayload> confirm(@Valid @RequestBody ConfirmRequest body,@AuthenticationPrincipal AuthPrincipal p,HttpServletRequest r){return ok(service.confirm(p.userId(),body.checkoutToken()),r);}
     private static<T>ApiResponse<T>ok(T d,HttpServletRequest r){return ApiResponse.success(d,String.valueOf(r.getAttribute("requestId")));}
     record DirectItemRequest(@NotNull Long skuId, @Min(1) int quantity){}
-    record PreviewRequest(List<Long> cartItemIds, @NotNull Long addressId, String receiver, String mobile, String regionCode, String addressDetail, String deliveryMethod, Long userCouponId, Integer pointsToUse, String source, @Valid DirectItemRequest directItem, List<@Valid DirectItemRequest> items){
+    record AttributionRequest(String aiTurnId, String exposureId) {}
+    record PreviewRequest(List<Long> cartItemIds, @NotNull Long addressId, String receiver, String mobile, String regionCode, String addressDetail, String deliveryMethod, Long userCouponId, Integer pointsToUse, String source, @Valid DirectItemRequest directItem, List<@Valid DirectItemRequest> items, AttributionRequest attribution){
+        PreviewRequest(List<Long> cartItemIds, Long addressId, String receiver, String mobile, String regionCode,
+                       String addressDetail, String deliveryMethod, Long userCouponId, Integer pointsToUse,
+                       String source, DirectItemRequest directItem, List<DirectItemRequest> items) {
+            this(cartItemIds, addressId, receiver, mobile, regionCode, addressDetail, deliveryMethod,
+                    userCouponId, pointsToUse, source, directItem, items, null);
+        }
         PreviewRequest(List<Long> cartItemIds, Long addressId, String receiver, String mobile, String regionCode, String addressDetail, String deliveryMethod, Long userCouponId, Integer pointsToUse){
             this(cartItemIds, addressId, receiver, mobile, regionCode, addressDetail, deliveryMethod, userCouponId, pointsToUse, null, null, null);
         }

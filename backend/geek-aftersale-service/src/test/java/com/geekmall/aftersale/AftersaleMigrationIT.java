@@ -21,16 +21,16 @@ class AftersaleMigrationIT {
             .withPassword("test");
 
     @Test
-    void migratesCleanAndUpgradesFromV2ToV3() throws Exception {
+    void migratesCleanAndUpgradesFromV2ToV4() throws Exception {
         String loc = Path.of("src", "main", "resources", "db", "migration").toAbsolutePath().normalize().toString();
 
-        // 1. Clean V1..V3
+        // 1. Clean V1..V4
         createDb("aftersale_clean");
         var clean = flyway("aftersale_clean", loc);
-        assertThat(clean.migrate().migrationsExecuted).isGreaterThanOrEqualTo(3);
+        assertThat(clean.migrate().migrationsExecuted).isEqualTo(4);
         clean.validate();
 
-        // 2. Upgrade V2 -> V3 with existing aftersale_order row
+        // 2. Upgrade V2 -> V4 with existing aftersale_order row
         String root = System.getenv().getOrDefault("ACCEPTANCE_TEMP_DIR", System.getProperty("java.io.tmpdir"));
         Path staging = Files.createTempDirectory(Path.of(root), "aftersale-v2-");
         try {
@@ -46,11 +46,13 @@ class AftersaleMigrationIT {
                  var st = conn.createStatement()) {
                 st.executeUpdate("""
                         INSERT INTO aftersale_order(id,aftersale_no,order_no,order_item_id,user_id,merchant_id,type,quantity,reason,status,requested_amount,approved_amount,snapshot_json,created_at,updated_at)
-                        VALUES(101,'AS-LEGACY','ORD-1',5001,10,2001,'REFUND_ONLY',1,'test','APPLIED',50.00,0.00,'{}',NOW(),NOW())
+                        VALUES(101,'AS-LEGACY','ORD-1',5001,10,2001,'REFUND_ONLY',1,'test','APPLIED',50.00,0.00,'{}',NOW(),NOW()),
+                        (102,'AS-EXCHANGE','ORD-1',5002,10,2001,'EXCHANGE',1,'test','EXCHANGING',0,0,'{}',NOW(),NOW()),
+                        (103,'AS-REPAIR','ORD-1',5003,10,2001,'REPAIR',1,'test','COMPLETED',0,0,'{}',NOW(),NOW())
                         """);
             }
             var head = flyway("aftersale_upgrade", loc);
-            assertThat(head.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(head.migrate().migrationsExecuted).isEqualTo(2);
             head.validate();
             try (var conn = DriverManager.getConnection(url("aftersale_upgrade"), "root", mysql.getPassword());
                  var st = conn.createStatement();
@@ -59,6 +61,14 @@ class AftersaleMigrationIT {
                 assertThat(rs.getObject(1)).isNull();
                 assertThat(rs.getObject(2)).isNull();
                 assertThat(rs.getObject(3)).isNull();
+                try (var stages = st.executeQuery("SELECT workflow_stage FROM aftersale_order ORDER BY id")) {
+                    assertThat(stages.next()).isTrue();
+                    assertThat(stages.getString(1)).isNull();
+                    assertThat(stages.next()).isTrue();
+                    assertThat(stages.getString(1)).isEqualTo("LEGACY_PENDING");
+                    assertThat(stages.next()).isTrue();
+                    assertThat(stages.getString(1)).isEqualTo("COMPLETED");
+                }
             }
         } finally {
             try (var files = Files.list(staging)) {

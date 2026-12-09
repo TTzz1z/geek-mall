@@ -22,7 +22,8 @@ COPY apps/${APP} ./apps/${APP}
 RUN pnpm install --frozen-lockfile --filter "{.}" --filter "@geek-mall/${APP}..."
 RUN pnpm --filter "@geek-mall/${APP}" build && cp -r apps/${APP}/dist${DIST_SUBPATH} /dist
 
-FROM nginx:1.27-alpine
+FROM nginx:1.29-alpine
+RUN apk upgrade --no-cache
 COPY deploy/nginx-spa.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /dist /usr/share/nginx/html
 HEALTHCHECK --interval=15s --timeout=3s --retries=5 CMD wget -qO- http://127.0.0.1/healthz || exit 1

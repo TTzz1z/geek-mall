@@ -29,6 +29,7 @@ geek:
     jwt-secret: ${JWT_SECRET:CHANGE_ME_JWT_SECRET_AT_LEAST_32_BYTES}
     issuer: geek-mall
   internal-key: ${INTERNAL_SERVICE_KEY:CHANGE_ME_INTERNAL_SERVICE_KEY}
+  security.reject-placeholder-internal-key: ${GEEK_SHARED_ENVIRONMENT:false}
   ai-service-url: ${AI_SERVICE_URL:http://127.0.0.1:9011}
   object-storage:
     endpoint: ${MINIO_ENDPOINT:http://localhost:9100}

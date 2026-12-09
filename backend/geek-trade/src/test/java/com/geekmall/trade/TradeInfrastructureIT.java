@@ -161,14 +161,21 @@ class TradeInfrastructureIT {
                 VALUES(7801,'GM-REFUND-IT',4,100,100,'SHIPPED','CHECKOUT-REFUND-IT',7802,'DEDUCTED',NOW(),NOW())
                 """);
         jdbc.update("""
+                INSERT INTO trade_sub_order(id,sub_order_no,order_id,merchant_id,shop_id,shop_name,
+                    total_amount,discount_amount,payable_amount,status,created_at,updated_at)
+                VALUES(7804,'GM-REFUND-IT-S01',7801,1001,1002,'fixture',100,0,100,'SHIPPED',NOW(),NOW())
+                """);
+        jdbc.update("""
                 INSERT INTO trade_order_item(id,order_id,sub_order_id,spu_id,sku_id,title,sku_snapshot,quantity,
                     unit_price,discount_amount,payable_amount,created_at)
                 VALUES(7803,7801,7804,10001,11001,'fixture',JSON_OBJECT(),2,50,0,100,NOW())
                 """);
         var settlement = mock(SettlementClient.class);
-        var tx = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        var manager = new DataSourceTransactionManager(jdbc.getDataSource());
+        var tx = new TransactionTemplate(manager);
         var tasks = new TradeTasks(jdbc, 120);
-        var first = new RefundService(jdbc, settlement, tasks);
+        var invoices = new TradeOrderSupportService(jdbc, new TradeEventStore(jdbc, new ObjectMapper()));
+        var first = new RefundService(jdbc, settlement, tasks, invoices, manager);
         var amount = new BigDecimal("50.00");
         var refund = tx.execute(status -> first.refund("GM-REFUND-IT", 7803, "AS-REFUND-IT", 1, amount));
         String refundNo = String.valueOf(refund.get("refundNo"));
@@ -179,7 +186,7 @@ class TradeInfrastructureIT {
                 SELECT COUNT(*) FROM trade_refund WHERE refund_no=? AND status='PROCESSING' AND succeeded_at IS NULL
                 """, Integer.class, refundNo)).isEqualTo(1);
 
-        var restarted = new RefundService(jdbc, settlement, tasks);
+        var restarted = new RefundService(jdbc, settlement, tasks, invoices, manager);
         assertThat(restarted.settle("AS-REFUND-IT")).isTrue();
         assertThat(restarted.settle("AS-REFUND-IT")).isTrue();
         assertThat(jdbc.queryForObject("SELECT status FROM trade_refund WHERE refund_no=?", String.class, refundNo))

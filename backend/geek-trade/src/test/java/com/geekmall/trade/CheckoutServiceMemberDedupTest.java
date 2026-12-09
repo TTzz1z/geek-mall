@@ -7,6 +7,7 @@ import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -65,7 +66,13 @@ class CheckoutServiceMemberDedupTest {
                     result_order_no VARCHAR(64) NULL,
                     expires_at TIMESTAMP NOT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    consumed_at TIMESTAMP NULL
+                    consumed_at TIMESTAMP NULL,
+                    preview_id VARCHAR(36), actor_key VARCHAR(46), session_key VARCHAR(36),
+                    ai_turn_id VARCHAR(255), exposure_id VARCHAR(255)
+                );
+                CREATE TABLE event_outbox (
+                    id BIGINT PRIMARY KEY, event_id VARCHAR(64), aggregate_type VARCHAR(64), aggregate_id VARCHAR(64),
+                    event_type VARCHAR(128), payload_json CLOB, status VARCHAR(32), created_at TIMESTAMP
                 );
                 """);
 
@@ -98,7 +105,9 @@ class CheckoutServiceMemberDedupTest {
         ));
 
         CartService cartService = new CartService(jdbc, products, inventory, mapper);
-        checkoutService = new CheckoutService(jdbc, cartService, products, inventory, marketing, member, mapper, 900);
+        checkoutService = new CheckoutService(jdbc, cartService, products, inventory, marketing, member, mapper,
+                new CheckoutAttributionClient("", "", "fixture", "test-analytics-secret"),
+                new TradeEventStore(jdbc, mapper), new DataSourceTransactionManager(ds), 900);
     }
 
     @Test

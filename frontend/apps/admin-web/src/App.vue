@@ -64,6 +64,9 @@ function mapApiMenus(items: Array<{ name: string; path: string; permission: stri
     for (const extra of adminMenus) {
       if (!mapped.some(m => m.path === extra.path)) mapped.push(extra)
     }
+  } else if (session.permissions.includes('invoice:read:any') && !mapped.some(m => m.path === '/invoices')) {
+    const invoiceMenu = byPath.get('/invoices')
+    if (invoiceMenu) mapped.push(invoiceMenu)
   } else if (isMerchantWorkspace(session.principal)) {
     for (const extra of [
       { path: '/inventory', label: '仓库库存', permission: 'merchant:product:view' },
@@ -96,7 +99,7 @@ watch(() => session.principal?.userId, loadMenus)
 
 <template>
   <RouterView v-if="route.meta.public" />
-  <div v-else class="admin-shell">
+  <div v-else class="admin-shell" :class="{ 'is-merchant': isMerchantWorkspace(session.principal) }">
     <aside class="admin-side">
       <a class="admin-brand" href="/dashboard">
         <b>GEEK</b><span>OPS</span>

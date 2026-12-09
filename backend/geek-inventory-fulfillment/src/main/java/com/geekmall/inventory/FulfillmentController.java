@@ -7,6 +7,7 @@ import com.geekmall.common.api.ApiResponse;
 import com.geekmall.common.api.BusinessException;
 import com.geekmall.common.domain.DistributedId;
 import com.geekmall.common.security.AuthPrincipal;
+import com.geekmall.common.security.InternalServiceAccess;
 import com.geekmall.common.security.TenantContext;
 import com.geekmall.common.web.InternalRestClient;
 import jakarta.servlet.http.HttpServletRequest;
@@ -35,6 +36,7 @@ class FulfillmentController {
     private static final Logger log = LoggerFactory.getLogger(FulfillmentController.class);
     private final JdbcTemplate jdbc;
     private final String internalKey;
+    private final InternalServiceAccess.Verifier internalAccess;
     private final RestClient aftersaleClient;
     private final ObjectMapper mapper;
 
@@ -44,6 +46,7 @@ class FulfillmentController {
                           ObjectMapper mapper) {
         this.jdbc = jdbc;
         this.internalKey = internalKey;
+        this.internalAccess = InternalServiceAccess.verifier(internalKey);
         this.aftersaleClient = InternalRestClient.create(aftersaleUrl);
         this.mapper = mapper;
     }
@@ -519,7 +522,7 @@ class FulfillmentController {
     }
 
     private void internal(String key) {
-        com.geekmall.common.security.InternalServiceAccess.require(key, internalKey);
+        internalAccess.require(key);
     }
 
     private static <T> ApiResponse<T> ok(T d, HttpServletRequest r) {
