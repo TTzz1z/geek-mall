@@ -9,6 +9,14 @@
     "orderNo": "GM1",
     "paymentNo": "PAY1",
     "amount": 100,
-    "channel": "SIMULATED"
+    "channel": "SIMULATED",
+    "attribution": {
+      "previewId": "PREVIEW1",
+      "actorKey": "u1.7Y0JhaS77gXCKGI1vKyU_OY6hh6EHdVoX0zCT6oNRgI",
+      "sessionKey": "89b993e4-c099-4dff-8578-1d840af717fe",
+      "aiTurnId": "TURN1",
+      "exposureId": "EXPOSURE1",
+      "source": "LIVE"
+    }
   }
 }

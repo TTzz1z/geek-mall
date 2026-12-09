@@ -18,7 +18,11 @@
         "inventory.stock.released.v1",
         "inventory.fulfillment.status-changed.v1",
         "marketing.seckill.order.v1",
-        "aftersale.refund.completed.v1"
+        "aftersale.refund.completed.v1",
+        "ai.turn.completed.v1",
+        "trade.checkout.previewed.v1",
+        "marketing.ab.exposed.v1",
+        "trade.invoice.adjustment-required.v1"
       ]
     },
     "aggregateType": { "type": "string" },
@@ -37,7 +41,19 @@
               "orderNo": { "type": "string", "minLength": 1 },
               "paymentNo": { "type": "string", "minLength": 1 },
               "amount": { "type": "number", "minimum": 0 },
-              "channel": { "type": "string", "minLength": 1 }
+              "channel": { "type": "string", "minLength": 1 },
+              "attribution": {
+                "type": "object",
+                "required": ["previewId", "actorKey", "sessionKey", "source"],
+                "properties": {
+                  "previewId": { "type": "string", "minLength": 1 },
+                  "actorKey": { "type": "string", "minLength": 1 },
+                  "sessionKey": { "type": ["string", "null"], "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$(?![\\s\\S])" },
+                  "aiTurnId": { "type": "string", "minLength": 1 },
+                  "exposureId": { "type": "string", "minLength": 1 },
+                  "source": { "const": "LIVE" }
+                }
+              }
             }
           }
         }

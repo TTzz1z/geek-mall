@@ -29,7 +29,11 @@
         "inventory.fulfillment.status-changed.v1",
         "marketing.seckill.order.v1",
         "inventory.stock.deducted.v1",
-        "aftersale.refund.completed.v1"
+        "aftersale.refund.completed.v1",
+        "ai.turn.completed.v1",
+        "trade.checkout.previewed.v1",
+        "marketing.ab.exposed.v1",
+        "trade.invoice.adjustment-required.v1"
       ]
     },
     "aggregateType": {
@@ -219,6 +223,43 @@
               "channel": {
                 "type": "string",
                 "minLength": 1
+              },
+              "attribution": {
+                "type": "object",
+                "required": [
+                  "previewId",
+                  "actorKey",
+                  "sessionKey",
+                  "source"
+                ],
+                "properties": {
+                  "previewId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "actorKey": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sessionKey": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$(?![\\s\\S])"
+                  },
+                  "aiTurnId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "exposureId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "source": {
+                    "const": "LIVE"
+                  }
+                }
               }
             }
           }
@@ -401,6 +442,253 @@
         "properties": {
           "payload": {
             "required": []
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "eventType": {
+            "const": "ai.turn.completed.v1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "producer": {
+            "const": "geek-ai"
+          },
+          "aggregateId": {
+            "description": "Matches payload.turnId."
+          },
+          "payload": {
+            "required": [
+              "turnId",
+              "conversationNo",
+              "actorKey",
+              "sessionKey",
+              "source"
+            ],
+            "properties": {
+              "turnId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "conversationNo": {
+                "type": "string",
+                "minLength": 1
+              },
+              "actorKey": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sessionKey": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$(?![\\s\\S])"
+              },
+              "source": {
+                "const": "LIVE"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "eventType": {
+            "const": "trade.checkout.previewed.v1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "producer": {
+            "const": "geek-trade"
+          },
+          "aggregateId": {
+            "description": "Matches payload.previewId."
+          },
+          "payload": {
+            "required": [
+              "previewId",
+              "actorKey",
+              "sessionKey",
+              "checkoutSource",
+              "source"
+            ],
+            "properties": {
+              "previewId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "actorKey": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sessionKey": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$(?![\\s\\S])"
+              },
+              "checkoutSource": {
+                "enum": [
+                  "CART",
+                  "BUY_NOW"
+                ]
+              },
+              "source": {
+                "const": "LIVE"
+              },
+              "aiTurnId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "exposureId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "eventType": {
+            "const": "marketing.ab.exposed.v1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "producer": {
+            "const": "geek-marketing"
+          },
+          "aggregateId": {
+            "description": "Matches payload.exposureId."
+          },
+          "payload": {
+            "required": [
+              "exposureId",
+              "assignmentId",
+              "experimentCode",
+              "variantCode",
+              "pageCode",
+              "pageVersion",
+              "actorKey",
+              "actorKind",
+              "sessionKey",
+              "source"
+            ],
+            "properties": {
+              "exposureId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "assignmentId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "experimentCode": {
+                "type": "string",
+                "minLength": 1
+              },
+              "variantCode": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pageCode": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pageVersion": {
+                "type": "string",
+                "minLength": 1
+              },
+              "actorKey": {
+                "type": "string",
+                "minLength": 1
+              },
+              "actorKind": {
+                "enum": [
+                  "USER",
+                  "VISITOR"
+                ]
+              },
+              "sessionKey": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$(?![\\s\\S])"
+              },
+              "source": {
+                "const": "LIVE"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "eventType": {
+            "const": "trade.invoice.adjustment-required.v1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "producer": {
+            "const": "geek-trade"
+          },
+          "aggregateId": {
+            "description": "Matches payload.applicationNo."
+          },
+          "payload": {
+            "required": [
+              "applicationNo",
+              "subOrderNo",
+              "refundNo",
+              "refundAmount",
+              "remainingAmount",
+              "currency"
+            ],
+            "properties": {
+              "applicationNo": {
+                "type": "string",
+                "minLength": 1
+              },
+              "subOrderNo": {
+                "type": "string",
+                "minLength": 1
+              },
+              "refundNo": {
+                "type": "string",
+                "minLength": 1
+              },
+              "refundAmount": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]{2}$(?![\\s\\S])"
+              },
+              "remainingAmount": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]{2}$(?![\\s\\S])"
+              },
+              "currency": {
+                "const": "CNY"
+              }
+            }
           }
         }
       }

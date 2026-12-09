@@ -2,6 +2,7 @@ package com.geekmall.common.security;
 
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.MalformedJwtException;
 import io.jsonwebtoken.security.Keys;
 
 import javax.crypto.SecretKey;
@@ -46,8 +47,24 @@ public final class JwtService {
     }
 
     public AuthPrincipal parse(String token) {
-        Claims claims = Jwts.parser().verifyWith(key).requireIssuer(issuer).build()
+        return principal(verifiedClaims(token));
+    }
+
+    public VerifiedAccess parseVerified(String token) {
+        Claims claims = verifiedClaims(token);
+        Date expiration = claims.getExpiration();
+        if (expiration == null) {
+            throw new MalformedJwtException("Access token must contain an expiration");
+        }
+        return new VerifiedAccess(principal(claims), expiration.toInstant());
+    }
+
+    private Claims verifiedClaims(String token) {
+        return Jwts.parser().verifyWith(key).requireIssuer(issuer).build()
                 .parseSignedClaims(token).getPayload();
+    }
+
+    private static AuthPrincipal principal(Claims claims) {
         long merchantId = claims.get("merchantId", Long.class);
         long shopId = claims.get("shopId", Long.class);
         return new AuthPrincipal(

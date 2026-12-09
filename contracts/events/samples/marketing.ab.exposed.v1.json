@@ -1,0 +1,20 @@
+{
+  "eventId": "evt-demo-r2-0003",
+  "eventType": "marketing.ab.exposed.v1",
+  "occurredAt": "2026-07-16T11:50:00Z",
+  "producer": "geek-marketing",
+  "aggregateId": "EXPOSURE1",
+  "version": 1,
+  "payload": {
+    "exposureId": "EXPOSURE1",
+    "assignmentId": "ASSIGNMENT1",
+    "experimentCode": "HOME_LAYOUT",
+    "variantCode": "B",
+    "pageCode": "HOME",
+    "pageVersion": "1",
+    "actorKey": "u1.7Y0JhaS77gXCKGI1vKyU_OY6hh6EHdVoX0zCT6oNRgI",
+    "actorKind": "USER",
+    "sessionKey": "89b993e4-c099-4dff-8578-1d840af717fe",
+    "source": "LIVE"
+  }
+}

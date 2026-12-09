@@ -51,13 +51,12 @@ public class ServiceWebConfiguration {
             @Value("${geek.internal-key}") String internalKey,
             @Value("${geek.security.reject-placeholder-internal-key:false}") boolean rejectPlaceholder) {
         return args -> {
-            if (!InternalServiceAccess.isPlaceholder(internalKey)) {
+            if (rejectPlaceholder) {
+                InternalServiceAccess.requireConfiguredNonPlaceholder(internalKey);
                 return;
             }
-            if (rejectPlaceholder) {
-                throw new IllegalStateException(
-                        "geek.internal-key must not be blank or '" + InternalServiceAccess.PLACEHOLDER_KEY
-                                + "'. Set INTERNAL_SERVICE_KEY in compose/.env.");
+            if (!InternalServiceAccess.isPlaceholder(internalKey)) {
+                return;
             }
             log.warn("INTERNAL_SERVICE_KEY is still the documented placeholder; set a unique key before shared/public deploy "
                     + "(or enable geek.security.reject-placeholder-internal-key=true)");

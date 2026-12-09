@@ -1,0 +1,16 @@
+{
+  "eventId": "evt-demo-r2-0004",
+  "eventType": "trade.invoice.adjustment-required.v1",
+  "occurredAt": "2026-07-17T12:00:00Z",
+  "producer": "geek-trade",
+  "aggregateId": "INV1",
+  "version": 1,
+  "payload": {
+    "applicationNo": "INV1",
+    "subOrderNo": "GM1-S01",
+    "refundNo": "REF1",
+    "refundAmount": "25.50",
+    "remainingAmount": "74.50",
+    "currency": "CNY"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "eventId": "evt-demo-r2-0002",
+  "eventType": "trade.checkout.previewed.v1",
+  "occurredAt": "2026-07-16T11:58:00Z",
+  "producer": "geek-trade",
+  "aggregateId": "PREVIEW1",
+  "version": 1,
+  "payload": {
+    "previewId": "PREVIEW1",
+    "actorKey": "u1.7Y0JhaS77gXCKGI1vKyU_OY6hh6EHdVoX0zCT6oNRgI",
+    "sessionKey": "89b993e4-c099-4dff-8578-1d840af717fe",
+    "checkoutSource": "CART",
+    "source": "LIVE",
+    "aiTurnId": "TURN1",
+    "exposureId": "EXPOSURE1"
+  }
+}
